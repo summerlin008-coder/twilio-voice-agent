@@ -13,15 +13,13 @@ export function LatencyWaterfall({ latencies }: Props) {
     );
   }
 
-  // Scale bars against actual server processing latency (tool verify + egress) separately from
-  // caller-initiated replan gap, so sub-millisecond dispatch spans remain clearly legible.
   const maxTurnMs = Math.max(
     4,
     ...latencies.map((l) => Math.max(l.firstTokenEgressMs ?? 0, l.toolVerifyMs ?? 0, l.llmTtftMs ?? 0))
   );
 
-  const rowHeight = 28;
-  const svgHeight = Math.max(48, latencies.length * rowHeight + 14);
+  const rowHeight = 30;
+  const svgHeight = Math.max(50, latencies.length * rowHeight + 14);
 
   return (
     <div className="panel-body" style={{ paddingTop: 10, paddingBottom: 10 }}>
@@ -56,7 +54,7 @@ export function LatencyWaterfall({ latencies }: Props) {
 
       <svg
         width="100%"
-        viewBox={`0 0 840 ${svgHeight}`}
+        viewBox={`0 0 700 ${svgHeight}`}
         role="img"
         aria-label="Sub-turn latency waterfall"
         style={{
@@ -68,8 +66,8 @@ export function LatencyWaterfall({ latencies }: Props) {
       >
         {latencies.map((sample, idx) => {
           const y = 10 + idx * rowHeight;
-          const barX = 88;
-          const barAreaW = 410;
+          const barX = 76;
+          const barAreaW = 280;
           const toolW = Math.max(8, ((sample.toolVerifyMs ?? 0) / maxTurnMs) * barAreaW);
           const egressW = Math.max(14, ((sample.firstTokenEgressMs ?? 0) / maxTurnMs) * barAreaW);
           const abortMarker = sample.bargeInAbortMs !== null;
@@ -88,21 +86,21 @@ export function LatencyWaterfall({ latencies }: Props) {
           return (
             <g key={sample.turnEpoch}>
               <text
-                x="12"
-                y={y + 13}
+                x="10"
+                y={y + 14}
                 fill="#8B949E"
-                fontSize="11"
+                fontSize="12"
                 fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
               >
                 Epoch {sample.turnEpoch}
               </text>
 
-              <rect x={barX} y={y + 2} width={barAreaW} height="14" rx="3" fill="#111922" />
+              <rect x={barX} y={y + 2} width={barAreaW} height="15" rx="3" fill="#111922" />
               <rect
                 x={barX}
                 y={y + 2}
                 width={Math.min(barAreaW, egressW)}
-                height="14"
+                height="15"
                 rx="3"
                 fill="rgba(34, 197, 94, 0.38)"
               />
@@ -110,7 +108,7 @@ export function LatencyWaterfall({ latencies }: Props) {
                 x={barX}
                 y={y + 2}
                 width={Math.min(barAreaW, toolW)}
-                height="14"
+                height="15"
                 rx="3"
                 fill="#2F81F7"
               />
@@ -119,17 +117,17 @@ export function LatencyWaterfall({ latencies }: Props) {
                   x={barX + Math.min(barAreaW - 6, egressW)}
                   y={y + 1}
                   width="5"
-                  height="16"
+                  height="17"
                   rx="2"
                   fill="#F22F46"
                 />
               )}
 
               <text
-                x={barX + barAreaW + 14}
-                y={y + 13}
+                x={barX + barAreaW + 12}
+                y={y + 14}
                 fill="#F0F6FC"
-                fontSize="11"
+                fontSize="12"
                 fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
               >
                 {labelParts.join(' | ')}

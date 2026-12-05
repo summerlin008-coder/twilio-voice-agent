@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import type { TurnTranscriptEntry } from '../engine/types.js';
 
 interface Props {
@@ -5,6 +6,14 @@ interface Props {
 }
 
 export function TranscriptPanel({ transcript }: Props) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight;
+    }
+  }, [transcript.length]);
+
   if (transcript.length === 0) {
     return (
       <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
@@ -15,7 +24,7 @@ export function TranscriptPanel({ transcript }: Props) {
 
   return (
     <div className="panel-body">
-      <div className="transcript-list">
+      <div className="transcript-list" ref={listRef}>
         {transcript.map((item) => (
           <div
             key={item.id}

@@ -359,8 +359,8 @@ textarea {
 .transcript-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: 196px;
+  gap: 6px;
+  max-height: 236px;
   overflow-y: auto;
 }
 
@@ -368,7 +368,7 @@ textarea {
   border: 1px solid var(--border-hairline);
   background: var(--bg-well);
   border-radius: 6px;
-  padding: 10px 12px;
+  padding: 7px 10px;
 }
 
 .transcript-item.interrupted {

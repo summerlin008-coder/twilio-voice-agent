@@ -12,7 +12,7 @@ describe('PortRelay HTTP + ConversationRelay WebSocket server', () => {
     }
   });
 
-  it('serves valid <Connect><ConversationRelay> TwiML and rejects forged Twilio signatures', async () => {
+  it('rejects unsigned requests on /twiml and /ws/conversation-relay even with spoofed harness headers', async () => {
     handle = await createPortRelayServer({
       port: 0,
       twilioAuthToken: 'test_auth_token_for_unit_test_only',
@@ -26,8 +26,21 @@ describe('PortRelay HTTP + ConversationRelay WebSocket server', () => {
     });
     expect(forbidden.status).toBe(403);
 
-    // Without auth token configured, local /twiml inspection generates valid ConversationRelay XML
-    await handle.close();
+    // Attempt header-spoofing bypass on public /ws/conversation-relay — must be rejected
+    await expect(
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${handle!.port}/ws/conversation-relay?mode=harness`,
+          { headers: { 'X-PortRelay-Mode': 'LOCAL_WEBSOCKET_HARNESS' } }
+        );
+        ws.once('open', () => resolve('opened'));
+        ws.once('unexpected-response', (_req, res) => reject(new Error(`HTTP_${res.statusCode}`)));
+        ws.once('error', reject);
+      })
+    ).rejects.toThrow('HTTP_403');
+  });
+
+  it('serves valid <Connect><ConversationRelay> TwiML in local dev mode', async () => {
     handle = await createPortRelayServer({
       port: 0,
       twilioAuthToken: '',
@@ -43,7 +56,7 @@ describe('PortRelay HTTP + ConversationRelay WebSocket server', () => {
     expect(xml).toContain('dtmfDetection="true"');
   });
 
-  it('executes real WebSocket protocol harness end-to-end and isolates provenance', async () => {
+  it('executes real WebSocket protocol harness end-to-end on /ws/harness and isolates provenance', async () => {
     handle = await createPortRelayServer({
       port: 0,
       twilioAuthToken: '',
@@ -57,13 +70,15 @@ describe('PortRelay HTTP + ConversationRelay WebSocket server', () => {
       body: JSON.stringify({ scenarioId: 'barge-in-reroute' }),
     });
     expect(runRes.status).toBe(200);
-    const payload = (await runRes.json()) as { session: { provenance: string; callSid: string; transcript: Array<{ interrupted: boolean }> } };
+    const payload = (await runRes.json()) as {
+      session: { provenance: string; callSid: string; transcript: Array<{ interrupted: boolean }> };
+    };
     expect(payload.session.provenance).toBe('LOCAL_WEBSOCKET_HARNESS');
     expect(payload.session.callSid.startsWith('HARNESS-LOCAL-')).toBe(true);
     expect(payload.session.transcript.some((t) => t.interrupted)).toBe(true);
   });
 
-  it('streams outbound text tokens over real WebSocket client and truncates on interrupt', async () => {
+  it('streams outbound text tokens over real WebSocket client on /ws/harness and truncates on interrupt', async () => {
     handle = await createPortRelayServer({
       port: 0,
       twilioAuthToken: '',
@@ -71,7 +86,7 @@ describe('PortRelay HTTP + ConversationRelay WebSocket server', () => {
       openaiApiKey: '',
     });
 
-    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/conversation-relay?mode=harness`);
+    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/harness`);
     const received: Array<Record<string, unknown>> = [];
 
     await new Promise<void>((resolve, reject) => {
@@ -115,7 +130,9 @@ describe('PortRelay HTTP + ConversationRelay WebSocket server', () => {
     expect(received.some((f) => f.type === 'text' && f.last === true)).toBe(true);
     const sessions = handle.getSessions();
     const direct = sessions.find((s) => s.sessionId === 'HARNESS-LOCAL-WS-DIRECT');
-    expect(direct?.transcript.some((t) => t.interrupted && t.spokenText === 'Verified dispatch record:')).toBe(true);
+    expect(
+      direct?.transcript.some((t) => t.interrupted && t.spokenText === 'Verified dispatch record:')
+    ).toBe(true);
 
     ws.close();
   });

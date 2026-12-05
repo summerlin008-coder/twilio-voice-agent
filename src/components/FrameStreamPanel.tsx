@@ -33,6 +33,26 @@ function summarizePayload(event: ProtocolFrameEvent): string {
   }
 }
 
+function formatInspectorPayload(event: ProtocolFrameEvent): string {
+  const payload = event.payload;
+  if (payload.type === 'end' && payload.handoffData) {
+    try {
+      const parsedHandoff = JSON.parse(payload.handoffData) as unknown;
+      return JSON.stringify(
+        {
+          type: 'end',
+          handoffDataParsed: parsedHandoff,
+        },
+        null,
+        2
+      );
+    } catch {
+      return JSON.stringify(payload, null, 2);
+    }
+  }
+  return JSON.stringify(payload, null, 2);
+}
+
 export function FrameStreamPanel({ frames }: Props) {
   const [filter, setFilter] = useState<FrameFilter>('all');
   const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
@@ -52,7 +72,7 @@ export function FrameStreamPanel({ frames }: Props) {
 
   return (
     <div className="panel">
-      <div className="panel-header" style={{ flexWrap: 'wrap' }}>
+      <div className="panel-header">
         <div>
           <h2 className="panel-title">ConversationRelay WebSocket Frame Stream</h2>
           <span className="panel-subtitle tabular">
@@ -88,40 +108,49 @@ export function FrameStreamPanel({ frames }: Props) {
       ) : (
         <div className="frame-split">
           <div className="frame-list">
-            {filtered.map((item) => (
-              <button
-                key={item.seq}
-                type="button"
-                className={`frame-row ${activeFrame?.seq === item.seq ? 'selected' : ''}`}
-                onClick={() => setSelectedSeq(item.seq)}
-              >
-                <span className="tabular" style={{ color: 'var(--text-muted)' }}>
-                  #{item.seq}
-                </span>
-                <span className={`tabular ${item.direction === 'inbound' ? 'dir-in' : 'dir-out'}`}>
-                  {item.direction === 'inbound' ? 'IN' : 'OUT'}
-                </span>
-                <span
-                  className={`tabular ${
-                    item.frameType === 'interrupt'
-                      ? 'type-interrupt'
-                      : item.frameType === 'end'
-                        ? 'type-end'
-                        : ''
-                  }`}
+            {filtered.map((item) => {
+              const highlightStyle =
+                item.frameType === 'interrupt'
+                  ? { borderLeft: '3px solid #F22F46' }
+                  : item.frameType === 'end' || item.frameType === 'language'
+                    ? { borderLeft: '3px solid #EAB308' }
+                    : undefined;
+              return (
+                <button
+                  key={item.seq}
+                  type="button"
+                  style={highlightStyle}
+                  className={`frame-row ${activeFrame?.seq === item.seq ? 'selected' : ''}`}
+                  onClick={() => setSelectedSeq(item.seq)}
                 >
-                  {item.frameType}
-                </span>
-                <span className="frame-preview">{summarizePayload(item)}</span>
-                <span className="tabular" style={{ color: 'var(--text-muted)', textAlign: 'right' }}>
-                  {item.relativeMs.toFixed(0)} ms
-                </span>
-              </button>
-            ))}
+                  <span className="tabular" style={{ color: 'var(--text-muted)' }}>
+                    #{item.seq}
+                  </span>
+                  <span className={`tabular ${item.direction === 'inbound' ? 'dir-in' : 'dir-out'}`}>
+                    {item.direction === 'inbound' ? 'IN' : 'OUT'}
+                  </span>
+                  <span
+                    className={`tabular ${
+                      item.frameType === 'interrupt'
+                        ? 'type-interrupt'
+                        : item.frameType === 'end'
+                          ? 'type-end'
+                          : ''
+                    }`}
+                  >
+                    {item.frameType}
+                  </span>
+                  <span className="frame-preview">{summarizePayload(item)}</span>
+                  <span className="tabular" style={{ color: 'var(--text-muted)', textAlign: 'right' }}>
+                    {item.relativeMs.toFixed(0)} ms
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           <pre className="json-inspector">
-            {activeFrame ? JSON.stringify(activeFrame.payload, null, 2) : 'Select a frame'}
+            {activeFrame ? formatInspectorPayload(activeFrame) : 'Select a frame'}
           </pre>
         </div>
       )}

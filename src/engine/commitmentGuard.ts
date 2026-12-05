@@ -30,12 +30,27 @@ const SAFE_NONCONFIRMATION: Record<LanguageCode, string> = {
     'Todavía no puedo confirmar ese cambio operativo porque no existe un recibo verificado para la solicitud actual.',
 };
 
+function extractClaimedBays(text: string): string[] {
+  const matches: string[] = [];
+  const regex = /\b(?:bay|bah[ií]a)\s+(\d+)\b/gi;
+  for (const m of text.matchAll(regex)) {
+    matches.push(`bay ${m[1]}`);
+  }
+  return matches;
+}
+
+function extractClaimedFacility(text: string): string | null {
+  const m = text.match(/(Port of Oakland Gate 4|Long Beach Terminal B|Otay Mesa Cold Annex)/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
 /**
  * Inspects proposed agent speech for operational commitments and enforces the strict
  * Zero Verbal Hallucination invariant:
- * - DOCK_RESERVATION requires a same-epoch verified `reserve_dock_slot` receipt with CONFIRMED_RESERVATION.
+ * - DOCK_RESERVATION requires a same-epoch verified `reserve_dock_slot` receipt with
+ *   exact bay equality (never substring match) and matching facility when mentioned.
  * - CUSTOMS_RELEASE requires a same-epoch verified `check_customs_hold` receipt with CUSTOMS_CLEARED.
- * - THERMAL_WAIVER can NEVER be autonomously approved by the voice agent (always requires human QA handoff).
+ * - THERMAL_WAIVER can NEVER be autonomously approved by the voice agent (always requires QA handoff).
  */
 export function evaluateCommitmentGuard(params: {
   proposedText: string;
@@ -61,7 +76,6 @@ export function evaluateCommitmentGuard(params: {
     }
   }
 
-  // Only receipts from the exact active turn epoch and matching shipment (if scoped) count
   const epochReceipts = receipts.filter(
     (r) =>
       r.turnEpoch === turnEpoch &&
@@ -85,15 +99,23 @@ export function evaluateCommitmentGuard(params: {
 
   const matchedReceiptIds: string[] = [];
   const missingClaims: CommitmentActionKind[] = [];
+  const claimedBays = extractClaimedBays(proposedText);
+  const claimedFacility = extractClaimedFacility(proposedText);
 
   for (const claim of detectedClaims) {
     if (claim === 'DOCK_RESERVATION') {
-      const dockReceipt = epochReceipts.find(
-        (r) =>
-          r.tool === 'reserve_dock_slot' &&
-          r.authoritativeStatus === 'CONFIRMED_RESERVATION' &&
-          (!r.bay || proposedText.toLowerCase().includes(r.bay.toLowerCase()))
-      );
+      const dockReceipt = epochReceipts.find((r) => {
+        if (r.tool !== 'reserve_dock_slot' || r.authoritativeStatus !== 'CONFIRMED_RESERVATION') {
+          return false;
+        }
+        const receiptBay = r.bay?.toLowerCase();
+        const bayOk =
+          claimedBays.length === 0 ||
+          (receiptBay !== undefined && claimedBays.every((cb) => cb === receiptBay));
+        const facilityOk =
+          !claimedFacility || (r.facility !== undefined && r.facility.toLowerCase() === claimedFacility);
+        return bayOk && facilityOk;
+      });
       if (dockReceipt) {
         matchedReceiptIds.push(dockReceipt.receiptId);
       } else {
@@ -109,7 +131,6 @@ export function evaluateCommitmentGuard(params: {
         missingClaims.push(claim);
       }
     } else if (claim === 'THERMAL_WAIVER') {
-      // GDP policy strictly forbids autonomous thermal excursion waivers without QA broker signoff
       missingClaims.push(claim);
     }
   }

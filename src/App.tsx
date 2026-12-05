@@ -438,6 +438,28 @@ export function App() {
                   </span>
                 ) : (
                   <>
+                    {[...activeSession.guardDecisions].reverse().map((g) => (
+                      <div
+                        key={g.id}
+                        style={{
+                          border: `1px solid ${g.blocked ? 'rgba(242, 47, 70, 0.45)' : 'var(--border-hairline)'}`,
+                          background: 'var(--bg-well)',
+                          borderRadius: 6,
+                          padding: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                          <span className="tabular" style={{ fontSize: 11, fontWeight: 600 }}>
+                            Guard Epoch {g.turnEpoch}
+                          </span>
+                          <span className={`badge ${g.blocked ? 'badge-blocked' : 'badge-ok'}`}>
+                            {g.blocked ? 'BLOCKED UNVERIFIED' : 'VERIFIED'}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{g.reason}</div>
+                      </div>
+                    ))}
+
                     {activeSession.receipts.map((r) => (
                       <div
                         key={r.receiptId}
@@ -457,28 +479,6 @@ export function App() {
                           </span>
                         </div>
                         <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{r.summary}</div>
-                      </div>
-                    ))}
-
-                    {activeSession.guardDecisions.map((g) => (
-                      <div
-                        key={g.id}
-                        style={{
-                          border: `1px solid ${g.blocked ? 'rgba(242, 47, 70, 0.45)' : 'var(--border-hairline)'}`,
-                          background: 'var(--bg-well)',
-                          borderRadius: 6,
-                          padding: 8,
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                          <span className="tabular" style={{ fontSize: 11, fontWeight: 600 }}>
-                            Guard Epoch {g.turnEpoch}
-                          </span>
-                          <span className={`badge ${g.blocked ? 'badge-blocked' : 'badge-ok'}`}>
-                            {g.blocked ? 'BLOCKED UNVERIFIED' : 'VERIFIED'}
-                          </span>
-                        </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{g.reason}</div>
                       </div>
                     ))}
                   </>

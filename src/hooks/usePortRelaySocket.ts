@@ -189,7 +189,12 @@ export function usePortRelaySocket() {
       });
       offlineOrchRef.current = orch;
       for (const step of PROTOCOL_SCENARIOS[0].steps) {
-        await orch.handleMessage(step.frame);
+        const frame = structuredClone(step.frame);
+        if (frame.type === 'setup') {
+          frame.sessionId = 'OFFLINE-REPLAY-88412';
+          frame.callSid = 'OFFLINE-REPLAY-CALL-88412';
+        }
+        await orch.handleMessage(frame);
       }
       const snap = orch.getSnapshot();
       snap.sessionId = 'OFFLINE-REPLAY-88412';
@@ -267,7 +272,7 @@ export function usePortRelaySocket() {
 
     if (health) {
       liveSocketRef.current?.close();
-      const ws = new WebSocket(`${DEFAULT_WS_BASE}/ws/conversation-relay?mode=harness`);
+      const ws = new WebSocket(`${DEFAULT_WS_BASE}/ws/harness`);
       liveSocketRef.current = ws;
       await new Promise<void>((resolve, reject) => {
         ws.onopen = () => {

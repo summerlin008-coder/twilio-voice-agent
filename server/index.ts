@@ -24,7 +24,11 @@ export interface ServerConfig {
   openaiApiKey: string;
   openaiVoiceModel: string;
   handoffTransferNumber: string;
+  allowLocalHarness: boolean;
 }
+
+const MAX_HTTP_BODY_BYTES = 64 * 1024;
+const MAX_RETAINED_SESSIONS = 50;
 
 export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   return {
@@ -41,13 +45,32 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ServerC
     openaiApiKey: (env.OPENAI_API_KEY ?? '').trim(),
     openaiVoiceModel: (env.OPENAI_VOICE_MODEL ?? 'gpt-4o-mini').trim(),
     handoffTransferNumber: (env.HANDOFF_TRANSFER_NUMBER ?? '').trim(),
+    allowLocalHarness: (env.ALLOW_LOCAL_HARNESS ?? 'true').toLowerCase() !== 'false',
   };
+}
+
+function isLoopbackRemote(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false;
+  return (
+    remoteAddress === '127.0.0.1' ||
+    remoteAddress === '::1' ||
+    remoteAddress === '::ffff:127.0.0.1'
+  );
 }
 
 function readRawBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    let totalBytes = 0;
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_HTTP_BODY_BYTES) {
+        req.destroy();
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
@@ -68,16 +91,15 @@ function validateTwilioRequest(
   url: string,
   params: Record<string, string>
 ): boolean {
-  if (!config.twilioValidateSignature || !config.twilioAuthToken) {
+  if (!config.twilioValidateSignature) {
     return true;
   }
-  if (!signature) {
+  if (!config.twilioAuthToken || !signature) {
     return false;
   }
   if (twilio.validateRequest(config.twilioAuthToken, signature, url, params)) {
     return true;
   }
-  // Twilio documented trailing-slash validation fallback
   const altUrl = url.endsWith('/') ? url.slice(0, -1) : `${url}/`;
   return twilio.validateRequest(config.twilioAuthToken, signature, altUrl, params);
 }
@@ -186,15 +208,30 @@ export async function createPortRelayServer(
     ...customConfig,
   };
 
+  if (config.publicDomain && config.twilioValidateSignature && !config.twilioAuthToken) {
+    throw new Error(
+      'Refusing to start public ConversationRelay server with TWILIO_VALIDATE_SIGNATURE=true and empty TWILIO_AUTH_TOKEN'
+    );
+  }
+
   const sessions = new Map<string, CallSessionState>();
   const telemetryClients = new Set<WebSocket>();
   const llmEnhancer = buildOpenAiEnhancer(config);
 
-  const broadcastSession = (snapshot: CallSessionState) => {
+  const retainSession = (snapshot: CallSessionState) => {
+    sessions.delete(snapshot.sessionId);
     sessions.set(snapshot.sessionId, snapshot);
+    while (sessions.size > MAX_RETAINED_SESSIONS) {
+      const oldestKey = sessions.keys().next().value;
+      if (oldestKey) sessions.delete(oldestKey);
+    }
+  };
+
+  const broadcastSession = (snapshot: CallSessionState) => {
+    retainSession(snapshot);
     const envelope = JSON.stringify({ type: 'session_update', session: snapshot });
     for (const client of telemetryClients) {
-      if (client.readyState === WebSocket.OPEN) {
+      if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 1_000_000) {
         client.send(envelope);
       }
     }
@@ -203,10 +240,9 @@ export async function createPortRelayServer(
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
 
-    // CORS headers for Vite dev/preview cross-origin checks on localhost
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Twilio-Signature, X-PortRelay-Mode');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Twilio-Signature');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -232,14 +268,26 @@ export async function createPortRelayServer(
     }
 
     if (reqUrl.pathname === '/twiml' && (req.method === 'POST' || req.method === 'GET')) {
-      const rawBody = req.method === 'POST' ? await readRawBody(req) : '';
+      let rawBody = '';
+      try {
+        rawBody = req.method === 'POST' ? await readRawBody(req) : '';
+      } catch {
+        res.writeHead(413, { 'Content-Type': 'text/plain' });
+        res.end('Payload Too Large');
+        return;
+      }
+
       const params = req.method === 'POST' ? parseFormUrlEncoded(rawBody) : {};
       const effectiveHost = config.publicDomain || req.headers.host || `${config.host}:${config.port}`;
       const useTls = Boolean(config.publicDomain);
       const expectedUrl = `${useTls ? 'https' : 'http'}://${effectiveHost}${reqUrl.pathname}${reqUrl.search}`;
       const sig = req.headers['x-twilio-signature'] as string | undefined;
 
-      if (!validateTwilioRequest(config, sig, expectedUrl, params)) {
+      // Require signature when enabled; allow unauthenticated local GET preview only when loopback & no auth token
+      const allowLocalPreview =
+        req.method === 'GET' && !config.publicDomain && !config.twilioAuthToken && isLoopbackRemote(req.socket.remoteAddress);
+
+      if (!allowLocalPreview && !validateTwilioRequest(config, sig, expectedUrl, params)) {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
         res.end('Forbidden: Invalid X-Twilio-Signature');
         return;
@@ -252,33 +300,71 @@ export async function createPortRelayServer(
     }
 
     if (reqUrl.pathname === '/twiml/handoff' && req.method === 'POST') {
-      const rawBody = await readRawBody(req);
+      let rawBody = '';
+      try {
+        rawBody = await readRawBody(req);
+      } catch {
+        res.writeHead(413, { 'Content-Type': 'text/plain' });
+        res.end('Payload Too Large');
+        return;
+      }
+
       const params = parseFormUrlEncoded(rawBody);
+      const effectiveHost = config.publicDomain || req.headers.host || `${config.host}:${config.port}`;
+      const useTls = Boolean(config.publicDomain);
+      const expectedUrl = `${useTls ? 'https' : 'http'}://${effectiveHost}${reqUrl.pathname}${reqUrl.search}`;
+      const sig = req.headers['x-twilio-signature'] as string | undefined;
+
+      if (!validateTwilioRequest(config, sig, expectedUrl, params)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Forbidden: Invalid X-Twilio-Signature');
+        return;
+      }
+
       const VoiceResponse = twilio.twiml.VoiceResponse;
       const vr = new VoiceResponse();
 
-      if (config.handoffTransferNumber) {
+      let isEscalation = false;
+      if (params.HandoffData) {
+        try {
+          const parsedHandoff = JSON.parse(params.HandoffData) as { ruleId?: string };
+          isEscalation = Boolean(parsedHandoff.ruleId);
+        } catch {
+          isEscalation = false;
+        }
+      }
+
+      if (isEscalation && config.handoffTransferNumber) {
         vr.say('Connecting you to the PortRelay senior customs and cold chain desk now.');
         vr.dial(config.handoffTransferNumber);
+      } else if (isEscalation) {
+        vr.say('Escalation summary logged. No external transfer number is configured in this environment.');
+        vr.hangup();
       } else {
-        vr.say(
-          'Your dispatch packet has been queued for a licensed broker callback. No transfer number is configured in this local environment.'
-        );
         vr.hangup();
       }
 
       res.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
       res.end(vr.toString());
-      // Record handoff notification cleanly if CallSid matches an active session
+
       if (params.CallSid) {
         for (const s of sessions.values()) {
           if (s.callSid === params.CallSid) {
-            s.status = 'ENDED';
-            s.endedAtIso = new Date().toISOString();
-            broadcastSession(s);
+            const updated: CallSessionState = {
+              ...s,
+              status: 'ENDED',
+              endedAtIso: new Date().toISOString(),
+            };
+            broadcastSession(updated);
           }
         }
       }
+      return;
+    }
+
+    if (!isLoopbackRemote(req.socket.remoteAddress)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Local workbench endpoints restricted to loopback origin' }));
       return;
     }
 
@@ -289,6 +375,11 @@ export async function createPortRelayServer(
     }
 
     if (reqUrl.pathname === '/api/harness/run' && req.method === 'POST') {
+      if (!config.allowLocalHarness) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Local harness disabled' }));
+        return;
+      }
       try {
         const bodyRaw = await readRawBody(req);
         const parsed = bodyRaw ? (JSON.parse(bodyRaw) as { scenarioId?: string }) : {};
@@ -314,7 +405,8 @@ export async function createPortRelayServer(
     res.end(JSON.stringify({ error: 'Not found' }));
   });
 
-  const relayWss = new WebSocketServer({ noServer: true });
+  const liveRelayWss = new WebSocketServer({ noServer: true });
+  const harnessRelayWss = new WebSocketServer({ noServer: true });
   const telemetryWss = new WebSocketServer({ noServer: true });
 
   telemetryWss.on('connection', (ws) => {
@@ -330,25 +422,15 @@ export async function createPortRelayServer(
     });
   });
 
-  relayWss.on('connection', (ws, req) => {
-    const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-    const isLocalHarness =
-      reqUrl.searchParams.get('mode') === 'harness' ||
-      req.headers['x-portrelay-mode'] === 'LOCAL_WEBSOCKET_HARNESS';
-
-    const initialProvenance: ProvenanceMode = isLocalHarness
-      ? 'LOCAL_WEBSOCKET_HARNESS'
-      : req.headers['x-twilio-signature']
-        ? 'LIVE_TWILIO_CONVERSATIONRELAY'
-        : 'LOCAL_WEBSOCKET_HARNESS';
-
+  const attachOrchestrator = (ws: WebSocket, provenance: ProvenanceMode) => {
     const tempId = `HARNESS-LOCAL-${Date.now().toString(36)}`;
     const orchestrator = new ConversationRelayOrchestrator({
       sessionId: tempId,
       callSid: tempId,
-      provenance: initialProvenance,
+      provenance,
       plannerMode: llmEnhancer ? 'OPENAI_STREAMING' : 'DETERMINISTIC_POLICY_PLANNER',
       llmEnhancer,
+      sendSetupGreeting: provenance !== 'LIVE_TWILIO_CONVERSATIONRELAY',
     });
 
     let hasInboundFrames = false;
@@ -356,6 +438,9 @@ export async function createPortRelayServer(
     ws.on('message', async (rawData) => {
       hasInboundFrames = true;
       const rawText = rawData.toString('utf8');
+      if (rawText.length > 32 * 1024 || orchestrator.isTerminal()) {
+        return;
+      }
       try {
         const result = await orchestrator.handleRawJson(rawText);
         if (!result.aborted) {
@@ -364,44 +449,64 @@ export async function createPortRelayServer(
               ws.send(JSON.stringify(frame));
             }
           }
+          broadcastSession(result.session);
+        } else if (result.session.status === 'INTERRUPTED') {
+          broadcastSession(result.session);
         }
-        broadcastSession(result.session);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        console.error('ConversationRelay frame handling diagnostic:', err instanceof Error ? err.message : err);
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'error', description: msg }));
+          ws.close(1003, 'Invalid ConversationRelay frame');
         }
       }
     });
 
     ws.on('close', () => {
       if (!hasInboundFrames) return;
-      const snap = orchestrator.getSnapshot();
-      if (snap.status !== 'ESCALATED' && snap.status !== 'ENDED') {
-        snap.status = 'ENDED';
-        snap.endedAtIso = new Date().toISOString();
-      }
-      broadcastSession(snap);
+      const endedSnapshot = orchestrator.markEnded();
+      broadcastSession(endedSnapshot);
     });
+  };
+
+  liveRelayWss.on('connection', (ws) => {
+    attachOrchestrator(ws, 'LIVE_TWILIO_CONVERSATIONRELAY');
+  });
+
+  harnessRelayWss.on('connection', (ws) => {
+    attachOrchestrator(ws, 'LOCAL_WEBSOCKET_HARNESS');
   });
 
   server.on('upgrade', (req, socket, head) => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
 
     if (reqUrl.pathname === '/ws/telemetry') {
+      if (!isLoopbackRemote(req.socket.remoteAddress)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       telemetryWss.handleUpgrade(req, socket, head, (ws) => {
         telemetryWss.emit('connection', ws, req);
       });
       return;
     }
 
-    if (reqUrl.pathname === '/ws/conversation-relay') {
-      const isHarness =
-        reqUrl.searchParams.get('mode') === 'harness' ||
-        req.headers['x-portrelay-mode'] === 'LOCAL_WEBSOCKET_HARNESS';
+    // Isolated loopback-only harness endpoint (never shares public Twilio path)
+    if (reqUrl.pathname === '/ws/harness') {
+      if (!config.allowLocalHarness || !isLoopbackRemote(req.socket.remoteAddress)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      harnessRelayWss.handleUpgrade(req, socket, head, (ws) => {
+        harnessRelayWss.emit('connection', ws, req);
+      });
+      return;
+    }
 
-      // Enforce X-Twilio-Signature on live Twilio upgrade requests when configured
-      if (!isHarness && config.twilioValidateSignature && config.twilioAuthToken) {
+    // Public Twilio ConversationRelay endpoint — strictly validates X-Twilio-Signature whenever enabled
+    if (reqUrl.pathname === '/ws/conversation-relay') {
+      if (config.twilioValidateSignature) {
         const effectiveHost = config.publicDomain || req.headers.host || `${config.host}:${config.port}`;
         const wsUrl = `${config.publicDomain ? 'wss' : 'ws'}://${effectiveHost}${reqUrl.pathname}${reqUrl.search}`;
         const sig = req.headers['x-twilio-signature'] as string | undefined;
@@ -412,8 +517,8 @@ export async function createPortRelayServer(
         }
       }
 
-      relayWss.handleUpgrade(req, socket, head, (ws) => {
-        relayWss.emit('connection', ws, req);
+      liveRelayWss.handleUpgrade(req, socket, head, (ws) => {
+        liveRelayWss.emit('connection', ws, req);
       });
       return;
     }
@@ -426,9 +531,7 @@ export async function createPortRelayServer(
     scenarioId: string
   ): Promise<CallSessionState> {
     const scenario = PROTOCOL_SCENARIOS.find((s) => s.id === scenarioId) ?? PROTOCOL_SCENARIOS[0];
-    const ws = new WebSocket(`ws://127.0.0.1:${boundPort}/ws/conversation-relay?mode=harness`, {
-      headers: { 'X-PortRelay-Mode': 'LOCAL_WEBSOCKET_HARNESS' },
-    });
+    const ws = new WebSocket(`ws://127.0.0.1:${boundPort}/ws/harness`);
 
     await new Promise<void>((resolve, reject) => {
       ws.once('open', () => resolve());
@@ -473,7 +576,8 @@ export async function createPortRelayServer(
     getSessions: () => Array.from(sessions.values()),
     close: () =>
       new Promise<void>((resolve, reject) => {
-        relayWss.close();
+        liveRelayWss.close();
+        harnessRelayWss.close();
         telemetryWss.close();
         server.close((err) => (err ? reject(err) : resolve()));
       }),

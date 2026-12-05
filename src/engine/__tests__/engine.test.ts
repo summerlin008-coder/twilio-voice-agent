@@ -138,6 +138,28 @@ describe('Verbal Commitment Guard invariants', () => {
     expect(decision.matchedReceiptIds).toContain(freshReceipt.receiptId);
   });
 
+  it('blocks Bay 10 claim when only Bay 1 receipt exists (prevents substring bypass)', () => {
+    const ledger = createInitialFreightLedger();
+    const receiptBay6 = reserveDockSlotTool(
+      ledger,
+      'SHP-88412',
+      'Port of Oakland Gate 4',
+      'Bay 6',
+      3
+    );
+    expect(receiptBay6.verified).toBe(true);
+
+    const decision = evaluateCommitmentGuard({
+      proposedText: 'Bay 60 is confirmed at Port of Oakland Gate 4.',
+      turnEpoch: 3,
+      activeShipmentId: 'SHP-88412',
+      receipts: [receiptBay6],
+      language: 'en-US',
+    });
+
+    expect(decision.blocked).toBe(true);
+  });
+
   it('always blocks autonomous thermal excursion waiver claims', () => {
     const decision = evaluateCommitmentGuard({
       proposedText: 'Temperature waiver is approved for shipment 90241.',
@@ -229,19 +251,27 @@ describe('ConversationRelayOrchestrator end-to-end scenarios', () => {
     expect(dockReceipts[1].bay).toBe('Bay 11');
   });
 
-  it('aborts in-flight async LLM generation immediately when interrupt arrives mid-turn', async () => {
+  it('aborts in-flight async LLM generation immediately when interrupt arrives mid-turn and retries interrupted language switch', async () => {
+    const deferred: { resolve?: (v: { text: string; ttftMs: number | null }) => void } = {};
+    let calls = 0;
+
     const orchestrator = new ConversationRelayOrchestrator({
       sessionId: 'HARNESS-LOCAL-ABORT',
       callSid: 'HARNESS-LOCAL-CALL-ABORT',
       provenance: 'LOCAL_WEBSOCKET_HARNESS',
       plannerMode: 'OPENAI_STREAMING',
-      llmEnhancer: ({ signal }) =>
+      llmEnhancer: ({ baselinePlan, signal }) =>
         new Promise((resolve, reject) => {
-          const timer = setTimeout(() => resolve({ text: 'Late stale answer', ttftMs: 120 }), 300);
-          signal.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(new Error('Aborted'));
-          });
+          calls += 1;
+          if (calls === 1) {
+            deferred.resolve = resolve;
+            signal.addEventListener('abort', () => {
+              // Keep reference so test can resolve after abort to assert stale resolution is discarded
+            });
+          } else {
+            resolve({ text: baselinePlan, ttftMs: 12 });
+          }
+          void reject;
         }),
     });
 
@@ -253,22 +283,100 @@ describe('ConversationRelayOrchestrator end-to-end scenarios', () => {
       to: '+2',
     });
 
-    const pendingPrompt = orchestrator.handleMessage({
+    const pendingSpanishPrompt = orchestrator.handleMessage({
       type: 'prompt',
-      voicePrompt: 'Check shipment 88412 status',
+      voicePrompt: 'Cambiar a español para envío 88412',
+      lang: 'es-ES',
       last: true,
     });
 
-    await new Promise((r) => setTimeout(r, 25));
+    await new Promise((r) => setTimeout(r, 15));
     const interruptRes = await orchestrator.handleMessage({
       type: 'interrupt',
       utteranceUntilInterrupt: '',
-      durationUntilInterruptMs: 25,
+      durationUntilInterruptMs: 15,
     });
-    const promptRes = await pendingPrompt;
+
+    // Resolve deferred enhancer AFTER interrupt — must produce zero frames and NOT lock language
+    deferred.resolve?.({ text: 'Late stale answer', ttftMs: 100 });
+    const promptRes = await pendingSpanishPrompt;
 
     expect(interruptRes.aborted).toBe(true);
     expect(promptRes.aborted).toBe(true);
     expect(promptRes.outboundFrames).toHaveLength(0);
+    expect(promptRes.session.language).toBe('en-US');
+
+    // Next eligible Spanish turn must still emit { type: 'language', ttsLanguage: 'es-ES' }
+    const retryTurn = await orchestrator.handleMessage({
+      type: 'prompt',
+      voicePrompt: 'Cambiar a español por favor, estado 88412',
+      lang: 'es-ES',
+      last: true,
+    });
+    expect(retryTurn.aborted).toBe(false);
+    expect(retryTurn.outboundFrames.some((f) => f.type === 'language' && f.ttsLanguage === 'es-ES')).toBe(
+      true
+    );
+  });
+
+  it('prevents late enhancer from overwriting terminal ENDED state and redacts DTMF PIN digits', async () => {
+    const deferred: { resolve?: (v: { text: string; ttftMs: number | null }) => void } = {};
+    const orchestrator = new ConversationRelayOrchestrator({
+      sessionId: 'HARNESS-LOCAL-TERM',
+      callSid: 'HARNESS-LOCAL-CALL-TERM',
+      provenance: 'LOCAL_WEBSOCKET_HARNESS',
+      plannerMode: 'OPENAI_STREAMING',
+      llmEnhancer: () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    });
+
+    await orchestrator.handleMessage({
+      type: 'setup',
+      sessionId: 'HARNESS-LOCAL-TERM',
+      callSid: 'HARNESS-LOCAL-CALL-TERM',
+      from: '+1',
+      to: '+2',
+    });
+
+    // Trigger pending prompt on deferred enhancer, then close before resolving
+    const pendingBeforeEnd = orchestrator.handleMessage({
+      type: 'prompt',
+      voicePrompt: 'Check shipment 77105 status',
+      last: true,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const ended = orchestrator.markEnded();
+    expect(ended.status).toBe('ENDED');
+    deferred.resolve?.({ text: 'Obsolete post-close text', ttftMs: 50 });
+    const postEndRes = await pendingBeforeEnd;
+    expect(postEndRes.aborted).toBe(true);
+    expect(postEndRes.outboundFrames).toHaveLength(0);
+    expect(orchestrator.getSnapshot().status).toBe('ENDED');
+
+    // Verify PIN 2059 containing '0' does NOT trigger DTMF 0 escalation on SHP-77105
+    const pinOrch = new ConversationRelayOrchestrator({
+      sessionId: 'HARNESS-LOCAL-PIN0',
+      callSid: 'HARNESS-LOCAL-CALL-PIN0',
+      provenance: 'LOCAL_WEBSOCKET_HARNESS',
+    });
+    await pinOrch.handleMessage({
+      type: 'setup',
+      sessionId: 'HARNESS-LOCAL-PIN0',
+      callSid: 'HARNESS-LOCAL-CALL-PIN0',
+      from: '+1',
+      to: '+2',
+    });
+    await pinOrch.handleMessage({ type: 'prompt', voicePrompt: 'Check shipment 77105', last: true });
+    for (const d of ['2', '0', '5', '9', '#']) {
+      await pinOrch.handleMessage({ type: 'dtmf', digit: d });
+    }
+    const pinSnap = pinOrch.getSnapshot();
+    expect(pinSnap.status).not.toBe('ESCALATED');
+    expect(pinSnap.verifiedPinShipmentIds).toContain('SHP-77105');
+    // Ensure PIN digits were redacted in stored frames
+    const dtmfFrames = pinSnap.frames.filter((f) => f.frameType === 'dtmf');
+    expect(dtmfFrames.every((f) => f.payload.type === 'dtmf' && f.payload.digit === '*')).toBe(true);
   });
 });

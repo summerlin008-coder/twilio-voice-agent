@@ -59,11 +59,13 @@ export class ConversationRelayOrchestrator {
   private state: CallSessionState;
   private ledger: FreightLedgerSnapshot;
   private dtmfBuffer = '';
+  private justAutoVerifiedPin = false;
   private frameSeq = 0;
   private startPerfMs = performance.now();
   private activeAbort: AbortController | null = null;
   private lastInterruptPerfMs: number | null = null;
   private llmEnhancer?: OptionalLlmEnhancer;
+  private sendSetupGreeting: boolean;
 
   constructor(opts: {
     sessionId: string;
@@ -71,9 +73,11 @@ export class ConversationRelayOrchestrator {
     provenance: ProvenanceMode;
     plannerMode?: PlannerMode;
     llmEnhancer?: OptionalLlmEnhancer;
+    sendSetupGreeting?: boolean;
   }) {
     this.ledger = createInitialFreightLedger();
     this.llmEnhancer = opts.llmEnhancer;
+    this.sendSetupGreeting = opts.sendSetupGreeting ?? opts.provenance !== 'LIVE_TWILIO_CONVERSATIONRELAY';
     const nowIso = new Date().toISOString();
     this.state = {
       sessionId: opts.sessionId,
@@ -99,6 +103,24 @@ export class ConversationRelayOrchestrator {
       ledger: this.ledger,
       errors: [],
     };
+  }
+
+  isTerminal(): boolean {
+    return this.state.status === 'ESCALATED' || this.state.status === 'ENDED';
+  }
+
+  /**
+   * Transitions session to terminal ENDED state (e.g., on socket close), aborting any
+   * pending async generation and preventing late completions from mutating state.
+   */
+  markEnded(): CallSessionState {
+    if (!this.isTerminal()) {
+      this.state.activeEpoch += 1;
+      this.activeAbort?.abort('SESSION_CLOSED');
+      this.state.status = 'ENDED';
+      this.state.endedAtIso = new Date().toISOString();
+    }
+    return this.getSnapshot();
   }
 
   getSnapshot(): CallSessionState {
@@ -129,6 +151,15 @@ export class ConversationRelayOrchestrator {
   }
 
   async handleMessage(msg: InboundRelayMessage): Promise<TurnExecutionResult> {
+    if (this.isTerminal()) {
+      return {
+        turnEpoch: this.state.activeEpoch,
+        aborted: true,
+        outboundFrames: [],
+        session: this.getSnapshot(),
+      };
+    }
+
     switch (msg.type) {
       case 'setup':
         return this.onSetup(msg);
@@ -165,7 +196,11 @@ export class ConversationRelayOrchestrator {
       timestampIso: new Date().toISOString(),
     });
 
-    const outbound = buildOutboundTextFrames(welcomeGreeting, 4);
+    // Twilio already speaks welcomeGreeting via TwiML attribute on live calls; emit text
+    // tokens only for local harness/offline simulation where Twilio TTS is absent.
+    const outbound: OutboundRelayMessage[] = this.sendSetupGreeting
+      ? buildOutboundTextFrames(welcomeGreeting, 4)
+      : [];
     for (const frame of outbound) {
       this.recordFrame('outbound', this.state.activeEpoch, frame);
     }
@@ -182,7 +217,6 @@ export class ConversationRelayOrchestrator {
     const interruptPerf = performance.now();
     this.lastInterruptPerfMs = interruptPerf;
 
-    // Cancel any in-flight generation immediately and invalidate epoch
     if (this.activeAbort && !this.activeAbort.signal.aborted) {
       this.activeAbort.abort('CONVERSATION_RELAY_INTERRUPT');
     }
@@ -217,16 +251,28 @@ export class ConversationRelayOrchestrator {
   private async onDtmf(msg: Extract<InboundRelayMessage, { type: 'dtmf' }>): Promise<TurnExecutionResult> {
     this.state.activeEpoch += 1;
     const epoch = this.state.activeEpoch;
-    this.recordFrame('inbound', epoch, msg);
+    // Redact keypad digits in recorded telemetry frames unless digit is top-level operator menu '0'
+    const isMenuTransfer = msg.digit === '0' && this.dtmfBuffer.length === 0;
+    this.recordFrame('inbound', epoch, {
+      ...msg,
+      digit: isMenuTransfer ? '0' : '*',
+    });
 
     const outbound: OutboundRelayMessage[] = [];
 
-    if (msg.digit === '0') {
+    if (isMenuTransfer) {
+      this.justAutoVerifiedPin = false;
       const escalation = evaluateDeterministicEscalation({
         session: this.state,
         dtmfDigit: msg.digit,
       });
-      if (escalation.shouldEscalate && escalation.ruleId && escalation.severity && escalation.escalationQueue && escalation.reason) {
+      if (
+        escalation.shouldEscalate &&
+        escalation.ruleId &&
+        escalation.severity &&
+        escalation.escalationQueue &&
+        escalation.reason
+      ) {
         return this.triggerEscalation(epoch, {
           ruleId: escalation.ruleId,
           severity: escalation.severity,
@@ -237,89 +283,85 @@ export class ConversationRelayOrchestrator {
     }
 
     if (msg.digit === '#') {
+      if (this.justAutoVerifiedPin && this.dtmfBuffer.length === 0) {
+        // Ignore optional trailing '#' right after 4-digit auto-verification
+        this.justAutoVerifiedPin = false;
+        return { turnEpoch: epoch, aborted: false, outboundFrames: [], session: this.getSnapshot() };
+      }
       const pin = this.dtmfBuffer;
       this.dtmfBuffer = '';
-      const targetShipment = this.state.activeShipmentId ?? 'SHP-88412';
-      const receipt = verifyCarrierPinTool(this.ledger, targetShipment, pin, epoch);
-      this.state.receipts.push(receipt);
-
-      let reply: string;
-      if (receipt.verified) {
-        if (!this.state.verifiedPinShipmentIds.includes(targetShipment)) {
-          this.state.verifiedPinShipmentIds.push(targetShipment);
-        }
-        this.state.failedAuthAttempts = 0;
-        reply =
-          this.state.language === 'es-ES'
-            ? `PIN del transportista verificado para ${targetShipment}. Indique su consulta de bahía o aduana.`
-            : `Carrier PIN verified for ${targetShipment}. State your dock bay or customs request.`;
-      } else {
-        this.state.failedAuthAttempts += 1;
-        const escalation = evaluateDeterministicEscalation({ session: this.state });
-        if (
-          escalation.shouldEscalate &&
-          escalation.ruleId &&
-          escalation.severity &&
-          escalation.escalationQueue &&
-          escalation.reason
-        ) {
-          return this.triggerEscalation(epoch, {
-            ruleId: escalation.ruleId,
-            severity: escalation.severity,
-            escalationQueue: escalation.escalationQueue,
-            reason: escalation.reason,
-          });
-        }
-        reply =
-          this.state.language === 'es-ES'
-            ? `PIN inválido para ${targetShipment}. Intente de nuevo o presione 0 para un operador.`
-            : `PIN did not match ${targetShipment}. Re-enter your four-digit PIN followed by pound, or press 0 for dispatch.`;
-      }
-
-      this.pushAgentSpeechTurn(epoch, reply, outbound);
-      return { turnEpoch: epoch, aborted: false, outboundFrames: outbound, session: this.getSnapshot() };
+      this.justAutoVerifiedPin = false;
+      return this.verifyPinAndRespond(epoch, pin, outbound);
     }
 
-    this.dtmfBuffer += msg.digit;
-    // Auto-verify once 4 numeric digits are collected if user didn't hit #
+    if (this.dtmfBuffer.length < 8) {
+      this.dtmfBuffer += msg.digit;
+    }
+    this.justAutoVerifiedPin = false;
+
     if (/^\d{4}$/.test(this.dtmfBuffer) && this.state.activeShipmentId) {
       const pin = this.dtmfBuffer;
       this.dtmfBuffer = '';
-      const receipt = verifyCarrierPinTool(this.ledger, this.state.activeShipmentId, pin, epoch);
-      this.state.receipts.push(receipt);
-      const reply = receipt.verified
-        ? `Carrier PIN verified for ${this.state.activeShipmentId}.`
-        : `PIN mismatch on ${this.state.activeShipmentId}. Press 0 for a human dispatcher or retry.`;
-      if (receipt.verified) {
-        this.state.verifiedPinShipmentIds.push(this.state.activeShipmentId);
-        this.state.failedAuthAttempts = 0;
-      } else {
-        this.state.failedAuthAttempts += 1;
-        const escalation = evaluateDeterministicEscalation({ session: this.state });
-        if (
-          escalation.shouldEscalate &&
-          escalation.ruleId &&
-          escalation.severity &&
-          escalation.escalationQueue &&
-          escalation.reason
-        ) {
-          return this.triggerEscalation(epoch, {
-            ruleId: escalation.ruleId,
-            severity: escalation.severity,
-            escalationQueue: escalation.escalationQueue,
-            reason: escalation.reason,
-          });
-        }
-      }
-      this.pushAgentSpeechTurn(epoch, reply, outbound);
+      this.justAutoVerifiedPin = true;
+      return this.verifyPinAndRespond(epoch, pin, outbound);
     }
 
     return { turnEpoch: epoch, aborted: false, outboundFrames: outbound, session: this.getSnapshot() };
   }
 
+  private verifyPinAndRespond(
+    epoch: number,
+    pin: string,
+    outbound: OutboundRelayMessage[]
+  ): TurnExecutionResult {
+    const targetShipment = this.state.activeShipmentId ?? 'SHP-88412';
+    const receipt = verifyCarrierPinTool(this.ledger, targetShipment, pin, epoch);
+    this.state.receipts.push(receipt);
+
+    if (receipt.verified) {
+      if (!this.state.verifiedPinShipmentIds.includes(targetShipment)) {
+        this.state.verifiedPinShipmentIds.push(targetShipment);
+      }
+      this.state.failedAuthAttempts = 0;
+      const reply =
+        this.state.language === 'es-ES'
+          ? `PIN del transportista verificado para ${targetShipment}. Indique su consulta de bahía o aduana.`
+          : `Carrier PIN verified for ${targetShipment}. State your dock bay or customs request.`;
+      this.pushAgentSpeechTurn(epoch, reply, outbound);
+      return { turnEpoch: epoch, aborted: false, outboundFrames: outbound, session: this.getSnapshot() };
+    }
+
+    this.state.failedAuthAttempts += 1;
+    const escalation = evaluateDeterministicEscalation({ session: this.state });
+    if (
+      escalation.shouldEscalate &&
+      escalation.ruleId &&
+      escalation.severity &&
+      escalation.escalationQueue &&
+      escalation.reason
+    ) {
+      return this.triggerEscalation(epoch, {
+        ruleId: escalation.ruleId,
+        severity: escalation.severity,
+        escalationQueue: escalation.escalationQueue,
+        reason: escalation.reason,
+      });
+    }
+
+    const reply =
+      this.state.language === 'es-ES'
+        ? `PIN inválido para ${targetShipment}. Intente de nuevo o presione 0 para un operador.`
+        : `PIN did not match ${targetShipment}. Re-enter your four-digit PIN followed by pound, or press 0 for dispatch.`;
+    this.pushAgentSpeechTurn(epoch, reply, outbound);
+    return { turnEpoch: epoch, aborted: false, outboundFrames: outbound, session: this.getSnapshot() };
+  }
+
   private onError(msg: Extract<InboundRelayMessage, { type: 'error' }>): TurnExecutionResult {
+    this.state.activeEpoch += 1;
+    const epoch = this.state.activeEpoch;
+    this.activeAbort?.abort('CONVERSATION_RELAY_ERROR');
     this.state.errors.push(msg.description);
-    this.recordFrame('inbound', this.state.activeEpoch, msg);
+    this.recordFrame('inbound', epoch, msg);
 
     const escalation = evaluateDeterministicEscalation({ session: this.state });
     if (
@@ -329,7 +371,7 @@ export class ConversationRelayOrchestrator {
       escalation.escalationQueue &&
       escalation.reason
     ) {
-      return this.triggerEscalation(this.state.activeEpoch, {
+      return this.triggerEscalation(epoch, {
         ruleId: escalation.ruleId,
         severity: escalation.severity,
         escalationQueue: escalation.escalationQueue,
@@ -338,7 +380,7 @@ export class ConversationRelayOrchestrator {
     }
 
     return {
-      turnEpoch: this.state.activeEpoch,
+      turnEpoch: epoch,
       aborted: false,
       outboundFrames: [],
       session: this.getSnapshot(),
@@ -347,7 +389,6 @@ export class ConversationRelayOrchestrator {
 
   private async onPrompt(msg: Extract<InboundRelayMessage, { type: 'prompt' }>): Promise<TurnExecutionResult> {
     const promptText = extractPromptText(msg);
-    // Partial interim prompts (last === false) do not finalize a turn or invoke tools
     if (msg.last === false) {
       this.recordFrame('inbound', this.state.activeEpoch, msg);
       return {
@@ -370,41 +411,26 @@ export class ConversationRelayOrchestrator {
     const outbound: OutboundRelayMessage[] = [];
     const nowIso = new Date().toISOString();
 
-    // Detect dynamic language switch requests (e.g., Spanish cross-border drivers)
-    let switchedLanguage: LanguageCode | null = null;
+    // Detect requested language change WITHOUT mutating committed session language until turn dispatches
+    let requestedLanguage: LanguageCode = this.state.language;
     if (/\b(español|spanish|en\s+español|cambiar\s+a\s+español)\b/i.test(promptText) || msg.lang?.startsWith('es')) {
-      if (this.state.language !== 'es-ES') {
-        this.state.language = 'es-ES';
-        switchedLanguage = 'es-ES';
-      }
+      requestedLanguage = 'es-ES';
     } else if (/\b(english|en\s+inglés)\b/i.test(promptText)) {
-      if (this.state.language !== 'en-US') {
-        this.state.language = 'en-US';
-        switchedLanguage = 'en-US';
-      }
+      requestedLanguage = 'en-US';
     }
+    const languageSwitchNeeded = requestedLanguage !== this.state.language;
 
     this.state.transcript.push({
       id: `turn_${epoch}_caller`,
       turnEpoch: epoch,
       speaker: 'caller',
-      language: this.state.language,
+      language: requestedLanguage,
       plannedText: promptText,
       spokenText: promptText,
       unsaidTail: '',
       interrupted: false,
       timestampIso: nowIso,
     });
-
-    if (switchedLanguage) {
-      const langFrame: OutboundRelayMessage = {
-        type: 'language',
-        ttsLanguage: switchedLanguage,
-        transcriptionLanguage: switchedLanguage,
-      };
-      outbound.push(langFrame);
-      this.recordFrame('outbound', epoch, langFrame);
-    }
 
     // 1. Structured Tool Dispatch (Strictly bound to active turnEpoch)
     const toolDispatchStart = performance.now();
@@ -420,12 +446,17 @@ export class ConversationRelayOrchestrator {
       turnReceipts.push(lookupShipmentTool(this.ledger, targetShipmentId, epoch, nowIso));
     }
 
-    // Parse live temperature spike reports (e.g., "+6.2°C" or "8.9 C" or "spiked to 9.4")
-    const tempMatch = promptText.match(/([+-]?\d+(?:\.\d+)?)\s*(?:°\s*c|degrees|grados|\bc\b)/i) ??
+    const tempMatch =
+      promptText.match(/([+-]?\d+(?:\.\d+)?)\s*(?:°\s*c|degrees|grados|\bc\b)/i) ??
       promptText.match(/\btemp(?:erature)?\s+(?:is|at|spiked\s+to|rose\s+to)\s+([+-]?\d+(?:\.\d+)?)/i);
-    if (targetShipmentId && (tempMatch || /\b(reefer|temp|temperature|cold|thermal|excursion|waiver|exenci[oó]n|temperatura)\b/i.test(promptText))) {
+    if (
+      targetShipmentId &&
+      (tempMatch || /\b(reefer|temp|temperature|cold|thermal|excursion|waiver|exenci[oó]n|temperatura)\b/i.test(promptText))
+    ) {
       const observedTemp = tempMatch ? Number(tempMatch[1]) : undefined;
-      turnReceipts.push(verifyColdChainExcursionTool(this.ledger, targetShipmentId, epoch, observedTemp, undefined, nowIso));
+      turnReceipts.push(
+        verifyColdChainExcursionTool(this.ledger, targetShipmentId, epoch, observedTemp, undefined, nowIso)
+      );
     }
 
     if (targetShipmentId && /\b(customs|cbp|hold|clearance|form\s*3461|aduana|liberar)\b/i.test(promptText)) {
@@ -434,17 +465,20 @@ export class ConversationRelayOrchestrator {
 
     const facilityMatch = promptText.match(/(Port of Oakland Gate 4|Long Beach Terminal B|Otay Mesa Cold Annex)/i);
     const bayMatch = promptText.match(/\bbay\s+(\d+)\b/i) ?? promptText.match(/\bbah[ií]a\s+(\d+)\b/i);
-    if (targetShipmentId && bayMatch) {
+    const hasBookingIntent = /\b(reserve|assign|book|move\s+to|reroute|switch\s+to|reservar|asignar)\b/i.test(promptText) &&
+      !/\b(do\s+not|don't|cancel|no\s+reservar)\b/i.test(promptText);
+
+    if (targetShipmentId && bayMatch && hasBookingIntent) {
       const shipment = this.ledger.shipments[targetShipmentId];
-      const facility = facilityMatch ? facilityMatch[1] : (
-        /oakland/i.test(promptText)
+      const facility = facilityMatch
+        ? facilityMatch[1]
+        : /oakland/i.test(promptText)
           ? 'Port of Oakland Gate 4'
           : /otay/i.test(promptText)
             ? 'Otay Mesa Cold Annex'
             : /long beach/i.test(promptText)
               ? 'Long Beach Terminal B'
-              : shipment?.assignedFacility ?? 'Port of Oakland Gate 4'
-      );
+              : shipment?.assignedFacility ?? 'Port of Oakland Gate 4';
       const bay = `Bay ${bayMatch[1]}`;
       turnReceipts.push(reserveDockSlotTool(this.ledger, targetShipmentId, facility, bay, epoch, nowIso));
     }
@@ -453,8 +487,7 @@ export class ConversationRelayOrchestrator {
     const toolDispatchMs = Math.round((toolDispatchStart - ingressPerf) * 100) / 100;
     const toolVerifyMs = Math.max(0.5, Math.round((toolVerifyEnd - toolDispatchStart) * 100) / 100);
 
-    // Discard tool receipts if barge-in occurred during async work
-    if (abortController.signal.aborted || this.state.activeEpoch !== epoch) {
+    if (abortController.signal.aborted || this.state.activeEpoch !== epoch || this.isTerminal()) {
       return { turnEpoch: epoch, aborted: true, outboundFrames: [], session: this.getSnapshot() };
     }
 
@@ -472,6 +505,17 @@ export class ConversationRelayOrchestrator {
       escalation.escalationQueue &&
       escalation.reason
     ) {
+      if (languageSwitchNeeded) {
+        this.state.language = requestedLanguage;
+        const langFrame: OutboundRelayMessage = {
+          type: 'language',
+          ttsLanguage: requestedLanguage,
+          transcriptionLanguage: requestedLanguage,
+        };
+        outbound.push(langFrame);
+        this.recordFrame('outbound', epoch, langFrame);
+      }
+
       this.state.latencies.push({
         turnEpoch: epoch,
         promptIngressIso: nowIso,
@@ -487,16 +531,21 @@ export class ConversationRelayOrchestrator {
         sttToWsIngressStatus: 'UNAVAILABLE_NO_PROVIDER_CLOCK',
       });
       this.lastInterruptPerfMs = null;
-      return this.triggerEscalation(epoch, {
-        ruleId: escalation.ruleId,
-        severity: escalation.severity,
-        escalationQueue: escalation.escalationQueue,
-        reason: escalation.reason,
-      }, outbound);
+
+      return this.triggerEscalation(
+        epoch,
+        {
+          ruleId: escalation.ruleId,
+          severity: escalation.severity,
+          escalationQueue: escalation.escalationQueue,
+          reason: escalation.reason,
+        },
+        outbound
+      );
     }
 
     // 3. Response Planning (Deterministic ground truth, optionally phrased via streaming OpenAI)
-    const baselinePlan = this.composeGroundedResponse(promptText, turnReceipts, targetShipmentId);
+    const baselinePlan = this.composeGroundedResponse(promptText, turnReceipts, targetShipmentId, requestedLanguage);
     let proposedResponse = baselinePlan;
     let llmTtftMs: number | null = null;
 
@@ -509,19 +558,35 @@ export class ConversationRelayOrchestrator {
           baselinePlan,
           signal: abortController.signal,
         });
-        if (abortController.signal.aborted || this.state.activeEpoch !== epoch) {
+        if (abortController.signal.aborted || this.state.activeEpoch !== epoch || this.isTerminal()) {
           return { turnEpoch: epoch, aborted: true, outboundFrames: [], session: this.getSnapshot() };
         }
         proposedResponse = llmResult.text;
         llmTtftMs = llmResult.ttftMs;
       } catch (err) {
-        if (abortController.signal.aborted || this.state.activeEpoch !== epoch) {
+        if (abortController.signal.aborted || this.state.activeEpoch !== epoch || this.isTerminal()) {
           return { turnEpoch: epoch, aborted: true, outboundFrames: [], session: this.getSnapshot() };
         }
-        // Explicitly preserve baseline deterministic response if OpenAI call fails
         this.state.errors.push(`LLM enhancer fallback: ${err instanceof Error ? err.message : String(err)}`);
         proposedResponse = baselinePlan;
       }
+    }
+
+    // Re-check abort & terminal state right before dispatching language switch or speech tokens
+    if (abortController.signal.aborted || this.state.activeEpoch !== epoch || this.isTerminal()) {
+      return { turnEpoch: epoch, aborted: true, outboundFrames: [], session: this.getSnapshot() };
+    }
+
+    // Commit language switch ONLY when turn genuinely dispatches
+    if (languageSwitchNeeded) {
+      this.state.language = requestedLanguage;
+      const langFrame: OutboundRelayMessage = {
+        type: 'language',
+        ttsLanguage: requestedLanguage,
+        transcriptionLanguage: requestedLanguage,
+      };
+      outbound.push(langFrame);
+      this.recordFrame('outbound', epoch, langFrame);
     }
 
     // 4. Verbal Commitment Guard (Zero Hallucination Enforcement)
@@ -534,10 +599,6 @@ export class ConversationRelayOrchestrator {
       nowIso,
     });
     this.state.guardDecisions.push(guardDecision);
-
-    if (abortController.signal.aborted || this.state.activeEpoch !== epoch) {
-      return { turnEpoch: epoch, aborted: true, outboundFrames: [], session: this.getSnapshot() };
-    }
 
     this.pushAgentSpeechTurn(epoch, guardDecision.finalText, outbound);
     const firstTokenEgressMs = Math.max(1, Math.round((performance.now() - ingressPerf) * 100) / 100);
@@ -574,9 +635,10 @@ export class ConversationRelayOrchestrator {
   private composeGroundedResponse(
     promptText: string,
     receipts: ToolVerificationReceipt[],
-    targetShipmentId: string | null
+    targetShipmentId: string | null,
+    language: LanguageCode
   ): string {
-    const isEs = this.state.language === 'es-ES';
+    const isEs = language === 'es-ES';
 
     if (!targetShipmentId) {
       return isEs
@@ -584,7 +646,6 @@ export class ConversationRelayOrchestrator {
         : 'Please provide your five-digit shipment ID, such as 88412, so I can verify customs and dock status.';
     }
 
-    // Explicit non-autonomous waiver rule: caller asks for thermal/customs waiver without qualifying receipt
     if (/\b(waiver|override|ignore\s+temp|exenci[oó]n)\b/i.test(promptText)) {
       return isEs
         ? `No puedo aprobar una exención térmica para ${targetShipmentId}. La política GDP exige escalación a un especialista de calidad.`
@@ -684,6 +745,7 @@ export class ConversationRelayOrchestrator {
     },
     outbound: OutboundRelayMessage[] = []
   ): TurnExecutionResult {
+    this.activeAbort?.abort('ESCALATION_TRIGGERED');
     const handoff = buildEscalationHandoffPayload(this.state, evaluation);
     this.state.handoff = handoff;
     this.state.status = 'ESCALATED';

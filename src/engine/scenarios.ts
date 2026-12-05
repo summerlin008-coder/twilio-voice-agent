@@ -20,7 +20,7 @@ export interface ProtocolScenario {
 export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
   {
     id: 'barge-in-reroute',
-    title: 'Mid-Speech Barge-In Reroute & Reefer Plug Check',
+    title: 'Barge-In Reroute & Reefer Spike',
     subtitle: 'Driver interrupts Bay 4 readout mid-sentence, reroutes SHP-88412 to Oakland Gate 4 Bay 6 with +6.4°C spike',
     shipmentId: 'SHP-88412',
     steps: [
@@ -92,7 +92,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
   },
   {
     id: 'bilingual-waiver-escalation',
-    title: 'Bilingual Spanish Switch, Waiver Block & Broker Handoff',
+    title: 'Bilingual Spanish & Broker Handoff',
     subtitle: 'Cross-border driver switches to es-ES mid-call; CBP exam + 8.9°C excursion triggers deterministic handoff',
     shipmentId: 'SHP-90241',
     steps: [
@@ -134,7 +134,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
   },
   {
     id: 'bay-conflict-recovery',
-    title: 'Dock Bay Conflict Guard & Alternate Bay Assignment',
+    title: 'Dock Conflict Guard & Alternate Bay',
     subtitle: 'Requests occupied Bay 4 on SHP-77105, receives honest conflict receipt, switches to open Bay 11',
     shipmentId: 'SHP-77105',
     steps: [
