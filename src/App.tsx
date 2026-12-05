@@ -114,7 +114,7 @@ export function App() {
             className={`nav-tab ${activeTab === 'workbench' ? 'active' : ''}`}
             onClick={() => setActiveTab('workbench')}
           >
-            Live Call Workbench
+            Workbench
           </button>
           <button
             type="button"
@@ -128,7 +128,7 @@ export function App() {
             className={`nav-tab ${activeTab === 'twiml' ? 'active' : ''}`}
             onClick={() => setActiveTab('twiml')}
           >
-            Twilio TwiML Setup
+            TwiML Setup
           </button>
         </nav>
 
@@ -205,7 +205,7 @@ export function App() {
                 {sessions.length > 1 && (
                   <select
                     className="select-field"
-                    style={{ width: 'auto', minWidth: 210 }}
+                    style={{ width: 'auto', maxWidth: '100%', minWidth: 0 }}
                     aria-label="Select recorded call session"
                     value={activeSession?.sessionId ?? ''}
                     onChange={(e) => setActiveSessionId(e.target.value)}
@@ -370,13 +370,28 @@ export function App() {
                     value={interruptPrefix}
                     onChange={(e) => setInterruptPrefix(e.target.value)}
                   />
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    onClick={() => void handleInterruptNow()}
-                  >
-                    Interrupt mid-stream
-                  </button>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      style={{ flex: 1 }}
+                      onClick={() => void handleInterruptNow()}
+                    >
+                      Interrupt mid-stream
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        void sendInteractiveFrame({
+                          type: 'error',
+                          description: 'Twilio TTS synthesis stream timeout (simulated fault)',
+                        })
+                      }
+                    >
+                      Inject fault
+                    </button>
+                  </div>
                 </div>
 
                 <div style={{ paddingTop: 6, borderTop: '1px solid var(--border-hairline)' }}>

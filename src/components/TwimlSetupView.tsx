@@ -6,8 +6,21 @@ interface Props {
   twimlPreview: string;
 }
 
+function formatTwimlXml(rawXml: string): string {
+  const trimmed = rawXml.trim();
+  if (trimmed.includes('\n')) return trimmed;
+  return trimmed
+    .replace(/></g, '>\n<')
+    .replace(/<Response>/g, '<Response>')
+    .replace(/<Connect /g, '  <Connect ')
+    .replace(/<ConversationRelay /g, '    <ConversationRelay\n      ')
+    .replace(/\s+(welcomeGreeting|ttsProvider|voice|transcriptionProvider|interruptible|welcomeGreetingInterruptible|interruptSensitivity|dtmfDetection|partialPrompts)=/g, '\n      $1=')
+    .replace(/<\/Connect>/g, '  </Connect>');
+}
+
 export function TwimlSetupView({ health, twimlPreview }: Props) {
   const [copied, setCopied] = useState(false);
+  const formattedXml = formatTwimlXml(twimlPreview);
 
   const copyXml = async () => {
     try {
@@ -81,7 +94,7 @@ export function TwimlSetupView({ health, twimlPreview }: Props) {
           </button>
         </div>
         <pre className="json-inspector" style={{ maxHeight: 340 }}>
-          {twimlPreview}
+          {formattedXml}
         </pre>
       </div>
 

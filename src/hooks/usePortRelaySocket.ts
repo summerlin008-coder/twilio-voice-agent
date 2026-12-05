@@ -72,6 +72,9 @@ export function usePortRelaySocket() {
       copy[idx] = next;
       return copy;
     });
+    if (next.ledger) {
+      setLedger(next.ledger);
+    }
     setActiveSessionId(next.sessionId);
   }, []);
 
@@ -108,9 +111,15 @@ export function usePortRelaySocket() {
       const sessRes = await fetch(`${DEFAULT_HTTP_BASE}/api/sessions`);
       if (sessRes.ok) {
         const list = (await sessRes.json()) as { sessions: CallSessionState[] };
-        if (list.sessions.length > 0) {
-          setSessions(list.sessions);
-          setActiveSessionId((curr) => curr ?? list.sessions[0].sessionId);
+        const nonEmpty = list.sessions.filter((s) => s.frames.length > 0);
+        if (nonEmpty.length > 0) {
+          setSessions(nonEmpty);
+          setActiveSessionId((curr) =>
+            curr && nonEmpty.some((s) => s.sessionId === curr) ? curr : nonEmpty[0].sessionId
+          );
+          if (nonEmpty[0].ledger) {
+            setLedger(nonEmpty[0].ledger);
+          }
         }
       }
     } catch (err) {
@@ -144,9 +153,17 @@ export function usePortRelaySocket() {
           | { type: 'sessions_list'; sessions: CallSessionState[] }
           | { type: 'session_update'; session: CallSessionState };
 
-        if (msg.type === 'sessions_list' && msg.sessions.length > 0) {
-          setSessions(msg.sessions);
-          setActiveSessionId((curr) => curr ?? msg.sessions[0].sessionId);
+        if (msg.type === 'sessions_list') {
+          const nonEmpty = msg.sessions.filter((s) => s.frames.length > 0);
+          if (nonEmpty.length > 0) {
+            setSessions(nonEmpty);
+            setActiveSessionId((curr) =>
+              curr && nonEmpty.some((s) => s.sessionId === curr) ? curr : nonEmpty[0].sessionId
+            );
+            if (nonEmpty[0].ledger) {
+              setLedger(nonEmpty[0].ledger);
+            }
+          }
         } else if (msg.type === 'session_update') {
           upsertSession(msg.session);
         }
@@ -324,6 +341,8 @@ export function usePortRelaySocket() {
   const activeSession =
     sessions.find((s) => s.sessionId === activeSessionId) ?? sessions[0] ?? null;
 
+  const activeLedger = activeSession?.ledger ?? ledger;
+
   const activeProvenance: ProvenanceMode =
     activeSession?.provenance ?? (health ? 'LOCAL_WEBSOCKET_HARNESS' : 'OFFLINE_PROTOCOL_REPLAY');
 
@@ -334,7 +353,7 @@ export function usePortRelaySocket() {
     sessions,
     activeSession,
     activeProvenance,
-    ledger,
+    ledger: activeLedger,
     isRunningHarness,
     setActiveSessionId,
     probeBackend,

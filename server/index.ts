@@ -351,9 +351,10 @@ export async function createPortRelayServer(
       llmEnhancer,
     });
 
-    broadcastSession(orchestrator.getSnapshot());
+    let hasInboundFrames = false;
 
     ws.on('message', async (rawData) => {
+      hasInboundFrames = true;
       const rawText = rawData.toString('utf8');
       try {
         const result = await orchestrator.handleRawJson(rawText);
@@ -374,6 +375,7 @@ export async function createPortRelayServer(
     });
 
     ws.on('close', () => {
+      if (!hasInboundFrames) return;
       const snap = orchestrator.getSnapshot();
       if (snap.status !== 'ESCALATED' && snap.status !== 'ENDED') {
         snap.status = 'ENDED';

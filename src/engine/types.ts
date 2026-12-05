@@ -225,6 +225,11 @@ export interface DockSlotRecord {
   reservedByShipment: string | null;
 }
 
+export interface FreightLedgerState {
+  shipments: Record<string, ShipmentRecord>;
+  dockSlots: DockSlotRecord[];
+}
+
 export interface CallSessionState {
   sessionId: string;
   callSid: string;
@@ -246,5 +251,6 @@ export interface CallSessionState {
   guardDecisions: CommitmentGuardDecision[];
   latencies: LatencySample[];
   handoff: EscalationHandoffPayload | null;
+  ledger: FreightLedgerState;
   errors: string[];
 }

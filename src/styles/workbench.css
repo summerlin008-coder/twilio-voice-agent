@@ -221,12 +221,13 @@ textarea {
 }
 
 .panel-header {
-  padding: 10px 14px;
+  padding: 9px 14px;
   border-bottom: 1px solid var(--border-hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .panel-title {
@@ -245,7 +246,7 @@ textarea {
 }
 
 .panel-body {
-  padding: 14px;
+  padding: 11px 14px;
 }
 
 /* === Metrics Strip === */
@@ -358,8 +359,8 @@ textarea {
 .transcript-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  max-height: 310px;
+  gap: 8px;
+  max-height: 196px;
   overflow-y: auto;
 }
 
@@ -624,11 +625,24 @@ textarea {
     min-height: 52px;
     padding: 8px 12px;
     flex-wrap: wrap;
+    gap: 8px;
+  }
+  .brand-group {
+    flex-wrap: wrap;
+    gap: 6px;
   }
   .nav-tabs {
     order: 3;
     width: 100%;
-    overflow-x: auto;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .nav-tab {
+    padding: 5px 6px;
+    font-size: 11px;
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .provenance-pill {
     font-size: 10px;

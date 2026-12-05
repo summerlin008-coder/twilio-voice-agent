@@ -96,11 +96,13 @@ export class ConversationRelayOrchestrator {
       guardDecisions: [],
       latencies: [],
       handoff: null,
+      ledger: this.ledger,
       errors: [],
     };
   }
 
   getSnapshot(): CallSessionState {
+    this.state.ledger = this.ledger;
     return structuredClone(this.state);
   }
 
