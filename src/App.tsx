@@ -13,38 +13,67 @@ import { LedgerAnalyticsView } from './components/LedgerAnalyticsView.js';
 import { TranscriptPanel } from './components/TranscriptPanel.js';
 import { TwimlSetupView } from './components/TwimlSetupView.js';
 import { PROTOCOL_SCENARIOS } from './engine/scenarios.js';
-import type { ProvenanceMode } from './engine/types.js';
+import type { HandoffCallbackOutcome, ProvenanceMode } from './engine/types.js';
 import { usePortRelaySocket } from './hooks/usePortRelaySocket.js';
 
 type ActiveTab = 'workbench' | 'analytics' | 'twiml';
 
-function provenanceDisplay(mode: ProvenanceMode): { label: string; className: string } {
+function provenanceDisplay(mode: ProvenanceMode): { label: string; shortLabel: string; className: string } {
   switch (mode) {
     case 'LIVE_TWILIO_CONVERSATIONRELAY':
-      return { label: 'LIVE TWILIO CONVERSATIONRELAY', className: 'provenance-pill provenance-live' };
+      return {
+        label: 'LIVE TWILIO CONVERSATIONRELAY',
+        shortLabel: 'LIVE TWILIO',
+        className: 'provenance-pill provenance-live',
+      };
     case 'LOCAL_WEBSOCKET_HARNESS':
-      return { label: 'LOCAL WEBSOCKET PROTOCOL HARNESS', className: 'provenance-pill provenance-harness' };
+      return {
+        label: 'LOCAL WEBSOCKET PROTOCOL HARNESS',
+        shortLabel: 'LOCAL WS HARNESS',
+        className: 'provenance-pill provenance-harness',
+      };
     case 'OFFLINE_PROTOCOL_REPLAY':
-      return { label: 'OFFLINE PROTOCOL REPLAY', className: 'provenance-pill provenance-offline' };
+      return {
+        label: 'OFFLINE PROTOCOL REPLAY',
+        shortLabel: 'OFFLINE REPLAY',
+        className: 'provenance-pill provenance-offline',
+      };
   }
+}
+
+function handoffOutcomeBadgeClass(outcome: HandoffCallbackOutcome | null): string {
+  if (!outcome) return 'badge-warn';
+  if (
+    outcome.status === 'RECONCILIATION_MISMATCH' ||
+    outcome.status === 'MALFORMED_HANDOFF_DATA' ||
+    !outcome.reconciled
+  ) {
+    return 'badge-blocked';
+  }
+  return 'badge-ok';
 }
 
 export function App() {
   const {
     health,
+    wsState,
     serverError,
     twimlPreview,
     sessions,
     activeSession,
+    writableSessionId,
+    isViewingReadOnlyRecording,
     activeProvenance,
     ledger,
     isRunningHarness,
+    syntheticGuardTrial,
     setActiveSessionId,
     probeBackend,
     runScenario,
     startInteractiveSession,
     sendInteractiveFrame,
-    testCommitmentViolation,
+    runSyntheticGuardTrial,
+    dismissSyntheticGuardTrial,
   } = usePortRelaySocket();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('workbench');
@@ -61,29 +90,49 @@ export function App() {
   const handleSendPrompt = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!promptInput.trim()) return;
-    await sendInteractiveFrame({
-      type: 'prompt',
-      voicePrompt: promptInput.trim(),
-      lang: activeSession?.language ?? 'en-US',
-      last: true,
-      confidence: 0.96,
-    });
+    try {
+      await sendInteractiveFrame({
+        type: 'prompt',
+        voicePrompt: promptInput.trim(),
+        lang: activeSession?.language ?? 'en-US',
+        last: true,
+        confidence: 0.96,
+      });
+    } catch {
+      // Surfacing occurs via serverError state inside usePortRelaySocket
+    }
   };
 
   const handleInterruptNow = async () => {
-    await sendInteractiveFrame({
-      type: 'interrupt',
-      utteranceUntilInterrupt: interruptPrefix,
-      durationUntilInterruptMs: 680,
-    });
+    try {
+      await sendInteractiveFrame({
+        type: 'interrupt',
+        utteranceUntilInterrupt: interruptPrefix,
+        durationUntilInterruptMs: 680,
+      });
+    } catch {
+      // Surfacing occurs via serverError state inside usePortRelaySocket
+    }
   };
 
   const handleDtmfDigit = async (digit: string) => {
-    await sendInteractiveFrame({
-      type: 'dtmf',
-      digit,
-    });
+    try {
+      await sendInteractiveFrame({
+        type: 'dtmf',
+        digit,
+      });
+    } catch {
+      // Surfacing occurs via serverError state inside usePortRelaySocket
+    }
   };
+
+  const latestInterruptFrame = activeSession?.frames
+    .filter((f) => f.frameType === 'interrupt')
+    .at(-1);
+
+  const activeShipmentPinVerified =
+    activeSession?.activeShipmentId != null &&
+    activeSession.verifiedPinShipmentIds.includes(activeSession.activeShipmentId);
 
   return (
     <div>
@@ -101,10 +150,11 @@ export function App() {
               />
             </svg>
           </div>
-          <span className="brand-title">PortRelay</span>
+          <h1 className="brand-title">PortRelay</h1>
           <span className={prov.className} data-testid="provenance-badge">
             <span className="provenance-dot" />
-            {prov.label}
+            <span className="prov-label-full">{prov.label}</span>
+            <span className="prov-label-short">{prov.shortLabel}</span>
           </span>
         </div>
 
@@ -134,7 +184,27 @@ export function App() {
 
         <div className="topbar-right">
           <span className="conn-pill tabular">
-            {health ? `WS Live (${sessions.length} calls)` : 'Static Replay'}
+            <span
+              className={`conn-dot ${
+                wsState === 'CONNECTED'
+                  ? 'conn-ok'
+                  : wsState === 'RECONNECTING'
+                    ? 'conn-warn'
+                    : 'conn-off'
+              }`}
+            />
+            <span className="conn-text-full">
+              {health
+                ? wsState === 'CONNECTED'
+                  ? `WS Live (${sessions.length})`
+                  : wsState === 'RECONNECTING'
+                    ? 'Reconnecting WS'
+                    : 'WS Closed'
+                : 'Static Replay'}
+            </span>
+            <span className="conn-text-short">
+              {health ? (wsState === 'CONNECTED' ? 'WS' : wsState === 'RECONNECTING' ? 'Reconn' : 'Off') : 'Replay'}
+            </span>
           </span>
           <button
             type="button"
@@ -143,36 +213,17 @@ export function App() {
             title="Retry connection to local Node ConversationRelay WebSocket server"
           >
             <RefreshCw size={12} />
-            Retry WS
+            <span className="retry-text">Retry WS</span>
           </button>
         </div>
       </header>
 
       {serverError && (
-        <div
-          style={{
-            maxWidth: 1440,
-            margin: '12px auto 0',
-            padding: '0 16px',
-          }}
-        >
-          <div
-            style={{
-              border: '1px solid rgba(234, 179, 8, 0.4)',
-              background: 'rgba(234, 179, 8, 0.08)',
-              color: '#fde047',
-              borderRadius: 6,
-              padding: '8px 12px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              fontSize: 12,
-            }}
-          >
+        <div className="banner-wrap">
+          <div className="warning-banner">
             <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <AlertTriangle size={14} />
-              {serverError}
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+              <span>{serverError}</span>
             </span>
           </div>
         </div>
@@ -191,21 +242,21 @@ export function App() {
           <section className="focal-column">
             <div className="panel">
               <div className="panel-header">
-                <div>
-                  <h1 className="panel-title">
+                <div style={{ minWidth: 0 }}>
+                  <h2 className="panel-title">
                     <PhoneCall size={14} color="#2F81F7" />
                     Call Session Telemetry
-                  </h1>
+                  </h2>
                   <span className="panel-subtitle tabular">
                     {activeSession
-                      ? `${activeSession.callSid} | ${activeSession.plannerMode}`
+                      ? `${activeSession.callSid} | ${activeSession.plannerMode} | ${activeSession.epochLedgerMode}`
                       : 'No call session loaded'}
                   </span>
                 </div>
                 {sessions.length > 1 && (
                   <select
                     className="select-field"
-                    style={{ width: 'auto', maxWidth: '100%', minWidth: 0 }}
+                    style={{ width: 'auto', maxWidth: 250, minWidth: 0, flexShrink: 0 }}
                     aria-label="Select recorded call session"
                     value={activeSession?.sessionId ?? ''}
                     onChange={(e) => setActiveSessionId(e.target.value)}
@@ -240,15 +291,52 @@ export function App() {
                     <div className="metric-value tabular">{activeSession.language}</div>
                   </div>
                   <div className="metric-cell">
-                    <div className="metric-label">Carrier PIN Verified</div>
+                    <div className="metric-label">Active Shipment PIN</div>
                     <div className="metric-value tabular">
-                      {activeSession.verifiedPinShipmentIds.length > 0 ? 'VERIFIED' : 'PENDING'}
+                      {activeShipmentPinVerified ? 'VERIFIED' : 'PENDING'}
                     </div>
                   </div>
                 </div>
               )}
 
               <LatencyWaterfall latencies={activeSession?.latencies ?? []} />
+
+              {latestInterruptFrame && latestInterruptFrame.payload.type === 'interrupt' && (
+                <div className="pinned-interrupt-strip tabular" data-testid="pinned-interrupt-strip">
+                  <span className="badge badge-blocked">
+                    Barge-in Frame #{latestInterruptFrame.seq}
+                  </span>
+                  <span className="pinned-interrupt-text">
+                    heard="{latestInterruptFrame.payload.utteranceUntilInterrupt}"
+                  </span>
+                  <span
+                    className="badge badge-neutral tabular"
+                    style={{ flex: '0 0 auto', whiteSpace: 'nowrap' }}
+                  >
+                    {typeof latestInterruptFrame.payload.durationUntilInterruptMs === 'number'
+                      ? `${latestInterruptFrame.payload.durationUntilInterruptMs} ms`
+                      : 'duration N/A'}
+                  </span>
+                </div>
+              )}
+
+              {activeSession?.handoff && (
+                <div className="pinned-handoff-strip tabular" data-testid="pinned-handoff-strip">
+                  <span className="badge badge-blocked">{activeSession.handoff.ruleId}</span>
+                  <span className="pinned-interrupt-text">
+                    Queue: {activeSession.handoff.escalationQueue} ({activeSession.handoff.severity})
+                  </span>
+                  <span className={`badge ${handoffOutcomeBadgeClass(activeSession.handoffOutcome)}`}>
+                    {activeSession.handoffOutcome
+                      ? activeSession.handoffOutcome.status
+                      : activeSession.provenance === 'OFFLINE_PROTOCOL_REPLAY'
+                        ? 'NOT APPLICABLE — OFFLINE REPLAY'
+                        : activeSession.provenance === 'LOCAL_WEBSOCKET_HARNESS'
+                          ? 'CALLBACK NOT EXERCISED BY HARNESS'
+                          : 'AWAITING /twiml/handoff'}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="panel">
@@ -259,7 +347,7 @@ export function App() {
                     Transcript and Barge-In Context Truncation
                   </h2>
                   <span className="panel-subtitle">
-                    Strikethrough tail shows unsaid TTS words purged from LLM memory on interrupt
+                    Unsaid TTS words excluded from subsequent turn context on interrupt
                   </span>
                 </div>
               </div>
@@ -277,7 +365,7 @@ export function App() {
                   Protocol Harness & Live Call Input
                 </h2>
               </div>
-              <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
                 <div>
                   <label
                     htmlFor="scenario-select"
@@ -316,17 +404,29 @@ export function App() {
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => void startInteractiveSession()}
+                    onClick={() => void startInteractiveSession().catch(() => {})}
                   >
                     New session
                   </button>
                 </div>
 
-                <form onSubmit={(e) => void handleSendPrompt(e)} style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 6, borderTop: '1px solid var(--border-hairline)' }}>
-                  <label
-                    htmlFor="prompt-input"
-                    style={{ fontSize: 11, color: 'var(--text-muted)' }}
-                  >
+                <div className="target-session-note tabular">
+                  {isViewingReadOnlyRecording
+                    ? `Viewing read-only session. Live controls target ${writableSessionId ?? 'a new interactive session'}.`
+                    : `Interactive target: ${writableSessionId ?? 'Auto-opens on send'}`}
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleSendPrompt(e)}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                    paddingTop: 6,
+                    borderTop: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <label htmlFor="prompt-input" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Send Caller Voice Prompt
                   </label>
                   <textarea
@@ -349,7 +449,7 @@ export function App() {
                           voicePrompt: 'Cambiar a español por favor',
                           lang: 'es-ES',
                           last: true,
-                        })
+                        }).catch(() => {})
                       }
                     >
                       Switch to Spanish
@@ -357,11 +457,16 @@ export function App() {
                   </div>
                 </form>
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid var(--border-hairline)' }}>
-                  <label
-                    htmlFor="interrupt-input"
-                    style={{ fontSize: 11, color: 'var(--text-muted)' }}
-                  >
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                    paddingTop: 6,
+                    borderTop: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <label htmlFor="interrupt-input" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     Barge-In Interrupt (utteranceUntilInterrupt)
                   </label>
                   <input
@@ -386,7 +491,7 @@ export function App() {
                         void sendInteractiveFrame({
                           type: 'error',
                           description: 'Twilio TTS synthesis stream timeout (simulated fault)',
-                        })
+                        }).catch(() => {})
                       }
                     >
                       Inject fault
@@ -424,13 +529,40 @@ export function App() {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => testCommitmentViolation(activeSession)}
+                    onClick={() => runSyntheticGuardTrial(activeSession)}
                   >
                     Test guard block
                   </button>
                 )}
               </div>
               <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {syntheticGuardTrial && (
+                  <div className="synthetic-guard-card">
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        marginBottom: 4,
+                        gap: 6,
+                      }}
+                    >
+                      <span className="badge badge-warn">ISOLATED GUARD TRIAL</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: '2px 6px', fontSize: 10 }}
+                        onClick={dismissSyntheticGuardTrial}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                      {syntheticGuardTrial.reason}
+                    </div>
+                  </div>
+                )}
+
                 {!activeSession ||
                 (activeSession.receipts.length === 0 && activeSession.guardDecisions.length === 0) ? (
                   <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>
@@ -438,27 +570,46 @@ export function App() {
                   </span>
                 ) : (
                   <>
-                    {[...activeSession.guardDecisions].reverse().map((g) => (
-                      <div
-                        key={g.id}
-                        style={{
-                          border: `1px solid ${g.blocked ? 'rgba(242, 47, 70, 0.45)' : 'var(--border-hairline)'}`,
-                          background: 'var(--bg-well)',
-                          borderRadius: 6,
-                          padding: 8,
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                          <span className="tabular" style={{ fontSize: 11, fontWeight: 600 }}>
-                            Guard Epoch {g.turnEpoch}
-                          </span>
-                          <span className={`badge ${g.blocked ? 'badge-blocked' : 'badge-ok'}`}>
-                            {g.blocked ? 'BLOCKED UNVERIFIED' : 'VERIFIED'}
-                          </span>
+                    {[...activeSession.guardDecisions].reverse().map((g) => {
+                      const badgeCls =
+                        g.outcome === 'BLOCKED_UNVERIFIED'
+                          ? 'badge-blocked'
+                          : g.outcome === 'VERIFIED_CLAIM'
+                            ? 'badge-ok'
+                            : 'badge-neutral';
+                      const badgeLabel =
+                        g.outcome === 'BLOCKED_UNVERIFIED'
+                          ? 'BLOCKED UNVERIFIED'
+                          : g.outcome === 'VERIFIED_CLAIM'
+                            ? 'VERIFIED'
+                            : 'NO PROTECTED CLAIM';
+                      return (
+                        <div
+                          key={g.id}
+                          style={{
+                            border: `1px solid ${g.blocked ? 'rgba(242, 47, 70, 0.45)' : 'var(--border-hairline)'}`,
+                            background: 'var(--bg-well)',
+                            borderRadius: 6,
+                            padding: 8,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              marginBottom: 4,
+                            }}
+                          >
+                            <span className="tabular" style={{ fontSize: 11, fontWeight: 600 }}>
+                              Guard Epoch {g.turnEpoch}
+                            </span>
+                            <span className={`badge ${badgeCls}`}>{badgeLabel}</span>
+                          </div>
+                          <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{g.reason}</div>
                         </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{g.reason}</div>
-                      </div>
-                    ))}
+                      );
+                    })}
 
                     {activeSession.receipts.map((r) => (
                       <div
@@ -470,7 +621,14 @@ export function App() {
                           padding: 8,
                         }}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            marginBottom: 4,
+                          }}
+                        >
                           <span className="tabular" style={{ fontSize: 11, fontWeight: 600 }}>
                             {r.tool}
                           </span>
@@ -492,7 +650,27 @@ export function App() {
                   <h2 className="panel-title">Deterministic Escalation Handoff</h2>
                   <span className="badge badge-blocked">{activeSession.handoff.ruleId}</span>
                 </div>
-                <pre className="json-inspector" style={{ maxHeight: 220 }}>
+                {activeSession.handoffOutcome && (
+                  <div
+                    style={{
+                      padding: '6px 12px',
+                      borderBottom: '1px solid var(--border-hairline)',
+                      background: 'var(--bg-well)',
+                      fontSize: 11,
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <span className="tabular">Action Callback</span>
+                    <span
+                      className={`badge ${handoffOutcomeBadgeClass(activeSession.handoffOutcome)} tabular`}
+                    >
+                      {activeSession.handoffOutcome.status}
+                    </span>
+                  </div>
+                )}
+                <pre className="json-inspector" style={{ maxHeight: 200 }}>
                   {JSON.stringify(activeSession.handoff, null, 2)}
                 </pre>
               </div>

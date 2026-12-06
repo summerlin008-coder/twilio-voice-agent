@@ -8,6 +8,7 @@ import {
 import { PROTOCOL_SCENARIOS } from '../engine/scenarios.js';
 import type {
   CallSessionState,
+  CommitmentGuardDecision,
   InboundRelayMessage,
   ProvenanceMode,
 } from '../engine/types.js';
@@ -21,16 +22,31 @@ export interface HealthStatus {
   publicDomainConfigured: boolean;
   plannerMode: 'OPENAI_STREAMING' | 'DETERMINISTIC_POLICY_PLANNER';
   activeSessionCount: number;
+  retainedSessionCount?: number;
 }
 
-const DEFAULT_HTTP_BASE =
-  import.meta.env.VITE_SERVER_ORIGIN ??
-  (typeof window !== 'undefined' && (window.location.port === '5173' || window.location.port === '4173')
-    ? 'http://127.0.0.1:8788'
-    : typeof window !== 'undefined'
-      ? window.location.origin
-      : 'http://127.0.0.1:8788');
+export type WsConnectionState = 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED';
 
+function resolveServerHttpBase(): string {
+  if (import.meta.env.VITE_SERVER_ORIGIN) {
+    return String(import.meta.env.VITE_SERVER_ORIGIN);
+  }
+  if (typeof window === 'undefined') {
+    return 'http://127.0.0.1:8788';
+  }
+  const isLocalHost =
+    window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+  if (isLocalHost) {
+    const targetPort = String(import.meta.env.VITE_SERVER_PORT ?? '8788');
+    if (window.location.port && window.location.port !== targetPort) {
+      return `http://127.0.0.1:${targetPort}`;
+    }
+    return window.location.origin;
+  }
+  return window.location.origin;
+}
+
+const DEFAULT_HTTP_BASE = resolveServerHttpBase();
 const DEFAULT_WS_BASE = DEFAULT_HTTP_BASE.replace(/^http/, 'ws');
 
 const FALLBACK_TWIML = `<?xml version="1.0" encoding="UTF-8"?>
@@ -53,39 +69,128 @@ const FALLBACK_TWIML = `<?xml version="1.0" encoding="UTF-8"?>
 
 export function usePortRelaySocket() {
   const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [wsState, setWsState] = useState<WsConnectionState>('DISCONNECTED');
   const [serverError, setServerError] = useState<string | null>(null);
   const [twimlPreview, setTwimlPreview] = useState<string>(FALLBACK_TWIML);
   const [sessions, setSessions] = useState<CallSessionState[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [writableSessionId, setWritableSessionId] = useState<string | null>(null);
   const [ledger, setLedger] = useState<FreightLedgerSnapshot>(() => createInitialFreightLedger());
   const [isRunningHarness, setIsRunningHarness] = useState(false);
+  const [syntheticGuardTrial, setSyntheticGuardTrial] =
+    useState<CommitmentGuardDecision | null>(null);
 
   const liveSocketRef = useRef<WebSocket | null>(null);
+  const writableSessionRef = useRef<string | null>(null);
+  const sessionVersionsRef = useRef<Map<string, number>>(new Map());
+  const interactiveSocketGenRef = useRef<number>(0);
+  const interactiveSetupPromiseRef = useRef<Promise<void> | null>(null);
   const telemetryWsRef = useRef<WebSocket | null>(null);
   const offlineOrchRef = useRef<ConversationRelayOrchestrator | null>(null);
+  const manualSelectionRef = useRef<boolean>(false);
+  const reconnectAttemptRef = useRef<number>(0);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const upsertSession = useCallback((next: CallSessionState) => {
-    setSessions((prev) => {
-      const idx = prev.findIndex((s) => s.sessionId === next.sessionId);
-      if (idx === -1) return [next, ...prev];
-      const copy = [...prev];
-      copy[idx] = next;
-      return copy;
-    });
-    if (next.ledger) {
-      setLedger(next.ledger);
-    }
-    setActiveSessionId(next.sessionId);
+  const setWritableTarget = useCallback((id: string | null) => {
+    writableSessionRef.current = id;
+    setWritableSessionId(id);
   }, []);
 
+  const releaseTerminalLiveSocket = useCallback(
+    (session: CallSessionState) => {
+      if (
+        writableSessionRef.current === session.sessionId &&
+        (session.status === 'ESCALATED' || session.status === 'ENDED')
+      ) {
+        if (liveSocketRef.current && liveSocketRef.current.readyState === WebSocket.OPEN) {
+          liveSocketRef.current.close(1000, 'Session terminal');
+        }
+        liveSocketRef.current = null;
+        setWritableTarget(null);
+      }
+    },
+    [setWritableTarget]
+  );
+
+  const selectSessionManually = useCallback((sessionId: string) => {
+    manualSelectionRef.current = true;
+    setActiveSessionId(sessionId);
+  }, []);
+
+  const mergeSessionsMonotonically = useCallback(
+    (incomingList: CallSessionState[], allowAutoSelect: boolean) => {
+      const nonEmpty = incomingList.filter((s) => s.frames.length > 0);
+      if (nonEmpty.length === 0) return;
+
+      const accepted: CallSessionState[] = [];
+      for (const incoming of nonEmpty) {
+        const knownVer = sessionVersionsRef.current.get(incoming.sessionId) ?? -1;
+        if (incoming.stateVersion >= knownVer) {
+          sessionVersionsRef.current.set(incoming.sessionId, incoming.stateVersion);
+          accepted.push(incoming);
+          releaseTerminalLiveSocket(incoming);
+        }
+      }
+      if (accepted.length === 0) return;
+
+      setSessions((prev) => {
+        const byId = new Map(prev.map((s) => [s.sessionId, s]));
+        for (const incoming of accepted) {
+          const curr = byId.get(incoming.sessionId);
+          if (!curr || incoming.stateVersion >= curr.stateVersion) {
+            byId.set(incoming.sessionId, incoming);
+          }
+        }
+        return Array.from(byId.values());
+      });
+      if (allowAutoSelect && !manualSelectionRef.current) {
+        setActiveSessionId((curr) =>
+          curr && accepted.some((s) => s.sessionId === curr) ? curr : accepted[0].sessionId
+        );
+      }
+      if (accepted[0].ledger && !manualSelectionRef.current) {
+        setLedger(accepted[0].ledger);
+      }
+    },
+    [releaseTerminalLiveSocket]
+  );
+
+  const upsertSession = useCallback(
+    (next: CallSessionState, forceSelect = false) => {
+      const knownVer = sessionVersionsRef.current.get(next.sessionId) ?? -1;
+      if (knownVer > next.stateVersion) {
+        return;
+      }
+      sessionVersionsRef.current.set(next.sessionId, next.stateVersion);
+      releaseTerminalLiveSocket(next);
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.sessionId === next.sessionId);
+        if (idx === -1) return [next, ...prev];
+        if (prev[idx].stateVersion > next.stateVersion) {
+          return prev;
+        }
+        const copy = [...prev];
+        copy[idx] = next;
+        return copy;
+      });
+      if (next.ledger) {
+        setLedger(next.ledger);
+      }
+      if (forceSelect || !manualSelectionRef.current) {
+        setActiveSessionId(next.sessionId);
+      }
+    },
+    [releaseTerminalLiveSocket]
+  );
+
   const probeBackend = useCallback(async () => {
-    // Only probe localhost backend when served locally (skip remote static GitHub Pages loopback noise)
     const isLocalOrigin =
       typeof window !== 'undefined' &&
       (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
 
     if (!isLocalOrigin) {
       setHealth(null);
+      setWsState('DISCONNECTED');
       setServerError('Static web build detected; running isolated Offline Protocol Replay engine.');
       return;
     }
@@ -111,19 +216,11 @@ export function usePortRelaySocket() {
       const sessRes = await fetch(`${DEFAULT_HTTP_BASE}/api/sessions`);
       if (sessRes.ok) {
         const list = (await sessRes.json()) as { sessions: CallSessionState[] };
-        const nonEmpty = list.sessions.filter((s) => s.frames.length > 0);
-        if (nonEmpty.length > 0) {
-          setSessions(nonEmpty);
-          setActiveSessionId((curr) =>
-            curr && nonEmpty.some((s) => s.sessionId === curr) ? curr : nonEmpty[0].sessionId
-          );
-          if (nonEmpty[0].ledger) {
-            setLedger(nonEmpty[0].ledger);
-          }
-        }
+        mergeSessionsMonotonically(list.sessions, true);
       }
     } catch (err) {
       setHealth(null);
+      setWsState('DISCONNECTED');
       setServerError(
         `Local WebSocket server unreachable at ${DEFAULT_HTTP_BASE}: ${
           err instanceof Error ? err.message : 'connection refused'
@@ -136,49 +233,73 @@ export function usePortRelaySocket() {
     void probeBackend();
   }, [probeBackend]);
 
-  // Attach live telemetry WebSocket whenever backend health passes
   useEffect(() => {
     if (!health) {
       telemetryWsRef.current?.close();
       telemetryWsRef.current = null;
+      setWsState('DISCONNECTED');
       return;
     }
 
-    const ws = new WebSocket(`${DEFAULT_WS_BASE}/ws/telemetry`);
-    telemetryWsRef.current = ws;
+    let disposed = false;
 
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(String(evt.data)) as
-          | { type: 'sessions_list'; sessions: CallSessionState[] }
-          | { type: 'session_update'; session: CallSessionState };
+    const connectTelemetry = () => {
+      if (disposed) return;
+      const ws = new WebSocket(`${DEFAULT_WS_BASE}/ws/telemetry`);
+      telemetryWsRef.current = ws;
 
-        if (msg.type === 'sessions_list') {
-          const nonEmpty = msg.sessions.filter((s) => s.frames.length > 0);
-          if (nonEmpty.length > 0) {
-            setSessions(nonEmpty);
-            setActiveSessionId((curr) =>
-              curr && nonEmpty.some((s) => s.sessionId === curr) ? curr : nonEmpty[0].sessionId
-            );
-            if (nonEmpty[0].ledger) {
-              setLedger(nonEmpty[0].ledger);
-            }
+      ws.onopen = () => {
+        if (disposed) return;
+        reconnectAttemptRef.current = 0;
+        setWsState('CONNECTED');
+        setServerError(null);
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(String(evt.data)) as
+            | { type: 'sessions_list'; sessions: CallSessionState[] }
+            | { type: 'session_update'; session: CallSessionState };
+
+          if (msg.type === 'sessions_list') {
+            mergeSessionsMonotonically(msg.sessions, true);
+          } else if (msg.type === 'session_update') {
+            upsertSession(msg.session, false);
           }
-        } else if (msg.type === 'session_update') {
-          upsertSession(msg.session);
+        } catch {
+          // Ignore malformed telemetry envelope
         }
-      } catch {
-        // Ignore malformed telemetry envelope
-      }
+      };
+
+      ws.onclose = () => {
+        if (disposed) return;
+        setWsState('RECONNECTING');
+        const attempt = reconnectAttemptRef.current;
+        reconnectAttemptRef.current = attempt + 1;
+        const delayMs = Math.min(8000, 500 * Math.pow(2, attempt));
+        reconnectTimerRef.current = setTimeout(() => {
+          connectTelemetry();
+        }, delayMs);
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
     };
 
+    connectTelemetry();
+
     return () => {
-      ws.close();
+      disposed = true;
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+      }
+      telemetryWsRef.current?.close();
       telemetryWsRef.current = null;
     };
   }, [health, upsertSession]);
 
-  // Seed initial offline replay snapshot if no session exists yet
+  // Seed initial offline replay snapshot if no session exists yet (kept strictly read-only)
   useEffect(() => {
     if (sessions.length > 0) return;
     const initReplay = async () => {
@@ -187,7 +308,6 @@ export function usePortRelaySocket() {
         callSid: 'OFFLINE-REPLAY-CALL-88412',
         provenance: 'OFFLINE_PROTOCOL_REPLAY',
       });
-      offlineOrchRef.current = orch;
       for (const step of PROTOCOL_SCENARIOS[0].steps) {
         const frame = structuredClone(step.frame);
         if (frame.type === 'setup') {
@@ -197,11 +317,8 @@ export function usePortRelaySocket() {
         await orch.handleMessage(frame);
       }
       const snap = orch.getSnapshot();
-      snap.sessionId = 'OFFLINE-REPLAY-88412';
-      snap.callSid = 'OFFLINE-REPLAY-CALL-88412';
-      snap.provenance = 'OFFLINE_PROTOCOL_REPLAY';
       setLedger(orch.getLedgerSnapshot());
-      upsertSession(snap);
+      upsertSession(snap, true);
     };
     void initReplay();
   }, [sessions.length, upsertSession]);
@@ -209,6 +326,7 @@ export function usePortRelaySocket() {
   const runScenario = useCallback(
     async (scenarioId: string) => {
       setIsRunningHarness(true);
+      manualSelectionRef.current = false;
       try {
         if (health) {
           const res = await fetch(`${DEFAULT_HTTP_BASE}/api/harness/run`, {
@@ -220,7 +338,7 @@ export function usePortRelaySocket() {
             throw new Error(`Harness failed with HTTP ${res.status}`);
           }
           const payload = (await res.json()) as { session: CallSessionState };
-          upsertSession(payload.session);
+          upsertSession(payload.session, true);
           setServerError(null);
         } else {
           const scenario =
@@ -231,7 +349,6 @@ export function usePortRelaySocket() {
             callSid: `OFFLINE-REPLAY-CALL-${suffix}`,
             provenance: 'OFFLINE_PROTOCOL_REPLAY',
           });
-          offlineOrchRef.current = orch;
           for (const step of scenario.steps) {
             const frame = structuredClone(step.frame);
             if (frame.type === 'setup') {
@@ -241,7 +358,7 @@ export function usePortRelaySocket() {
             await orch.handleMessage(frame);
           }
           setLedger(orch.getLedgerSnapshot());
-          upsertSession(orch.getSnapshot());
+          upsertSession(orch.getSnapshot(), true);
         }
       } catch (err) {
         setServerError(err instanceof Error ? err.message : 'Scenario execution failed');
@@ -253,95 +370,179 @@ export function usePortRelaySocket() {
   );
 
   const startInteractiveSession = useCallback(async () => {
-    const suffix = Date.now().toString(36).slice(-4).toUpperCase();
-    const sessionId = health
-      ? `HARNESS-LOCAL-INTERACTIVE-${suffix}`
-      : `OFFLINE-REPLAY-INTERACTIVE-${suffix}`;
-    const callSid = health
-      ? `HARNESS-LOCAL-CALL-${suffix}`
-      : `OFFLINE-REPLAY-CALL-${suffix}`;
+    if (interactiveSetupPromiseRef.current) {
+      await interactiveSetupPromiseRef.current;
+      return;
+    }
 
-    const setupFrame: InboundRelayMessage = {
-      type: 'setup',
-      sessionId,
-      callSid,
-      from: 'WORKBENCH-CALLER',
-      to: 'PORTRELAY-DISPATCH',
-      customParameters: { interactive: 'true' },
-    };
+    const setupTask = (async () => {
+      const gen = ++interactiveSocketGenRef.current;
+      // Clear prior writable ownership immediately so concurrent sends or stale terminal telemetry
+      // on an older session cannot target or close the replacement socket during setup handshake.
+      setWritableTarget(null);
+      const priorWs = liveSocketRef.current;
+      liveSocketRef.current = null;
+      if (priorWs) {
+        try {
+          priorWs.close(1000, 'Replaced by new interactive session');
+        } catch {
+          // ignore cleanup errors on prior socket
+        }
+      }
 
-    if (health) {
-      liveSocketRef.current?.close();
-      const ws = new WebSocket(`${DEFAULT_WS_BASE}/ws/harness`);
-      liveSocketRef.current = ws;
-      await new Promise<void>((resolve, reject) => {
-        ws.onopen = () => {
-          ws.send(JSON.stringify(setupFrame));
-          resolve();
-        };
-        ws.onerror = () => reject(new Error('Failed to open live WebSocket session'));
-      });
-      setActiveSessionId(sessionId);
-    } else {
-      const orch = new ConversationRelayOrchestrator({
+      manualSelectionRef.current = false;
+      const suffix = Date.now().toString(36).slice(-4).toUpperCase();
+      const sessionId = health
+        ? `HARNESS-LOCAL-INTERACTIVE-${suffix}`
+        : `OFFLINE-REPLAY-INTERACTIVE-${suffix}`;
+      const callSid = health
+        ? `HARNESS-LOCAL-CALL-${suffix}`
+        : `OFFLINE-REPLAY-CALL-${suffix}`;
+
+      const setupFrame: InboundRelayMessage = {
+        type: 'setup',
         sessionId,
         callSid,
-        provenance: 'OFFLINE_PROTOCOL_REPLAY',
-      });
-      offlineOrchRef.current = orch;
-      await orch.handleMessage(setupFrame);
-      setLedger(orch.getLedgerSnapshot());
-      upsertSession(orch.getSnapshot());
+        from: 'WORKBENCH-CALLER',
+        to: 'PORTRELAY-DISPATCH',
+        customParameters: { interactive: 'true' },
+      };
+
+      if (health) {
+        const ws = new WebSocket(`${DEFAULT_WS_BASE}/ws/harness`);
+        liveSocketRef.current = ws;
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const timeout = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            if (interactiveSocketGenRef.current === gen && liveSocketRef.current === ws) {
+              liveSocketRef.current = null;
+              setWritableTarget(null);
+            }
+            reject(new Error('Timed out waiting for interactive WebSocket setup acknowledgement.'));
+            try {
+              ws.close(1000, 'Interactive setup timeout');
+            } catch {
+              // Ignore socket cleanup errors after rejection
+            }
+          }, 2500);
+
+          ws.onmessage = (evt) => {
+            if (settled) return;
+            try {
+              const msg = JSON.parse(String(evt.data)) as { type?: string; last?: boolean };
+              if (msg.type === 'text' && msg.last === true) {
+                settled = true;
+                clearTimeout(timeout);
+                ws.onmessage = null;
+                resolve();
+              }
+            } catch {
+              // ignore non-JSON
+            }
+          };
+          ws.onopen = () => {
+            ws.send(JSON.stringify(setupFrame));
+          };
+          ws.onerror = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            reject(new Error('Failed to open live WebSocket session'));
+          };
+        });
+        ws.onclose = () => {
+          if (interactiveSocketGenRef.current === gen && liveSocketRef.current === ws) {
+            liveSocketRef.current = null;
+            if (writableSessionRef.current === sessionId) {
+              setWritableTarget(null);
+            }
+          }
+        };
+        if (interactiveSocketGenRef.current === gen && liveSocketRef.current === ws) {
+          setWritableTarget(sessionId);
+          setActiveSessionId(sessionId);
+        }
+      } else {
+        const orch = new ConversationRelayOrchestrator({
+          sessionId,
+          callSid,
+          provenance: 'OFFLINE_PROTOCOL_REPLAY',
+        });
+        offlineOrchRef.current = orch;
+        await orch.handleMessage(setupFrame);
+        setWritableTarget(sessionId);
+        setLedger(orch.getLedgerSnapshot());
+        upsertSession(orch.getSnapshot(), true);
+      }
+    })();
+
+    interactiveSetupPromiseRef.current = setupTask;
+    try {
+      await setupTask;
+      setServerError(null);
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : 'Interactive session setup failed');
+      throw err;
+    } finally {
+      if (interactiveSetupPromiseRef.current === setupTask) {
+        interactiveSetupPromiseRef.current = null;
+      }
     }
-  }, [health, upsertSession]);
+  }, [health, setWritableTarget, upsertSession]);
 
   const sendInteractiveFrame = useCallback(
     async (frame: InboundRelayMessage) => {
-      if (health && liveSocketRef.current && liveSocketRef.current.readyState === WebSocket.OPEN) {
+      manualSelectionRef.current = false;
+      if (interactiveSetupPromiseRef.current) {
+        await interactiveSetupPromiseRef.current;
+      }
+      if (
+        health &&
+        writableSessionRef.current &&
+        liveSocketRef.current &&
+        liveSocketRef.current.readyState === WebSocket.OPEN
+      ) {
         liveSocketRef.current.send(JSON.stringify(frame));
         return;
       }
 
       if (health) {
-        // Auto-open interactive WebSocket on first send if connected to backend
         await startInteractiveSession();
-        await new Promise((r) => setTimeout(r, 40));
         if (liveSocketRef.current && liveSocketRef.current.readyState === WebSocket.OPEN) {
           liveSocketRef.current.send(JSON.stringify(frame));
           return;
         }
       }
 
-      if (!offlineOrchRef.current) {
+      if (!offlineOrchRef.current || offlineOrchRef.current.isTerminal()) {
         await startInteractiveSession();
       }
       if (offlineOrchRef.current) {
         await offlineOrchRef.current.handleMessage(frame);
         setLedger(offlineOrchRef.current.getLedgerSnapshot());
-        upsertSession(offlineOrchRef.current.getSnapshot());
+        upsertSession(offlineOrchRef.current.getSnapshot(), true);
       }
     },
     [health, startInteractiveSession, upsertSession]
   );
 
-  const testCommitmentViolation = useCallback(
-    (session: CallSessionState) => {
-      const decision = evaluateCommitmentGuard({
-        proposedText:
-          'Bay 9 is confirmed at Port of Oakland Gate 4 and temperature waiver is approved.',
-        turnEpoch: session.activeEpoch + 1,
-        activeShipmentId: session.activeShipmentId ?? 'SHP-88412',
-        receipts: session.receipts,
-        language: session.language,
-      });
-      const updated: CallSessionState = {
-        ...session,
-        guardDecisions: [...session.guardDecisions, decision],
-      };
-      upsertSession(updated);
-    },
-    [upsertSession]
-  );
+  const runSyntheticGuardTrial = useCallback((session: CallSessionState) => {
+    const decision = evaluateCommitmentGuard({
+      proposedText:
+        'Bay 9 is confirmed at Port of Oakland Gate 4 and load is authorized to proceed through customs.',
+      turnEpoch: session.activeEpoch + 1,
+      activeShipmentId: session.activeShipmentId ?? 'SHP-88412',
+      receipts: session.receipts,
+      language: session.language,
+    });
+    setSyntheticGuardTrial(decision);
+  }, []);
+
+  const dismissSyntheticGuardTrial = useCallback(() => {
+    setSyntheticGuardTrial(null);
+  }, []);
 
   const activeSession =
     sessions.find((s) => s.sessionId === activeSessionId) ?? sessions[0] ?? null;
@@ -351,20 +552,28 @@ export function usePortRelaySocket() {
   const activeProvenance: ProvenanceMode =
     activeSession?.provenance ?? (health ? 'LOCAL_WEBSOCKET_HARNESS' : 'OFFLINE_PROTOCOL_REPLAY');
 
+  const isViewingReadOnlyRecording =
+    Boolean(activeSession) && activeSession?.sessionId !== writableSessionId;
+
   return {
     health,
+    wsState,
     serverError,
     twimlPreview,
     sessions,
     activeSession,
+    writableSessionId,
+    isViewingReadOnlyRecording,
     activeProvenance,
     ledger: activeLedger,
     isRunningHarness,
-    setActiveSessionId,
+    syntheticGuardTrial,
+    setActiveSessionId: selectSessionManually,
     probeBackend,
     runScenario,
     startInteractiveSession,
     sendInteractiveFrame,
-    testCommitmentViolation,
+    runSyntheticGuardTrial,
+    dismissSyntheticGuardTrial,
   };
 }

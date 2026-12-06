@@ -5,6 +5,8 @@ export type ProvenanceMode =
 
 export type PlannerMode = 'OPENAI_STREAMING' | 'DETERMINISTIC_POLICY_PLANNER';
 
+export type EpochLedgerMode = 'SHARED_SERVER_AUTHORITY' | 'ISOLATED_REPLAY_SNAPSHOT';
+
 export type LanguageCode = 'en-US' | 'es-ES';
 
 // === Twilio ConversationRelay Protocol Inbound Frames ===
@@ -101,12 +103,15 @@ export type ToolName =
   | 'lookup_shipment'
   | 'verify_cold_chain_excursion'
   | 'check_customs_hold'
+  | 'check_dock_availability'
   | 'reserve_dock_slot'
   | 'verify_carrier_pin';
 
 export type AuthoritativeToolStatus =
   | 'VERIFIED_MATCH'
   | 'CONFIRMED_RESERVATION'
+  | 'SLOT_AVAILABLE_UNRESERVED'
+  | 'SLOT_ALREADY_ASSIGNED'
   | 'EXCURSION_CRITICAL'
   | 'EXCURSION_CAUTION'
   | 'CUSTOMS_CLEARED'
@@ -124,6 +129,7 @@ export interface ToolVerificationReceipt {
   facility?: string;
   bay?: string;
   verified: boolean;
+  measurementSource?: 'LEDGER_PROBE' | 'CALLER_REPORTED';
   authoritativeStatus: AuthoritativeToolStatus;
   summary: string;
   latencyMs: number;
@@ -132,17 +138,28 @@ export interface ToolVerificationReceipt {
 
 export type CommitmentActionKind = 'DOCK_RESERVATION' | 'CUSTOMS_RELEASE' | 'THERMAL_WAIVER';
 
+export type GuardOutcomeKind = 'VERIFIED_CLAIM' | 'NO_PROTECTED_CLAIM' | 'BLOCKED_UNVERIFIED';
+
 export interface CommitmentGuardDecision {
   id: string;
   turnEpoch: number;
   proposedText: string;
   finalText: string;
   blocked: boolean;
+  outcome: GuardOutcomeKind;
   detectedClaims: CommitmentActionKind[];
   matchedReceiptIds: string[];
   reason: string;
   timestampIso: string;
 }
+
+export type InterruptTruncationMode = 'EXACT_PREFIX' | 'SUBSTRING_MATCH' | 'ALIGNMENT_UNKNOWN';
+
+export type OutboundDeliveryState =
+  | 'PLANNED'
+  | 'ENQUEUED_WS'
+  | 'DROPPED_STALE'
+  | 'OFFLINE_REPLAY';
 
 export interface TurnTranscriptEntry {
   id: string;
@@ -153,7 +170,10 @@ export interface TurnTranscriptEntry {
   spokenText: string;
   unsaidTail: string;
   interrupted: boolean;
+  truncationMode?: InterruptTruncationMode;
+  rawReportedInterrupt?: string;
   durationUntilInterruptMs?: number;
+  deliveryState?: OutboundDeliveryState;
   timestampIso: string;
 }
 
@@ -163,6 +183,7 @@ export interface ProtocolFrameEvent {
   turnEpoch: number;
   frameType: RelayFrame['type'];
   payload: RelayFrame;
+  deliveryState?: OutboundDeliveryState;
   receivedAtIso: string;
   relativeMs: number;
 }
@@ -170,10 +191,12 @@ export interface ProtocolFrameEvent {
 export interface LatencySample {
   turnEpoch: number;
   promptIngressIso: string;
+  outcome: 'PENDING' | 'COMPLETED' | 'CANCELLED' | 'ESCALATED';
   toolDispatchMs: number | null;
   toolVerifyMs: number | null;
   llmTtftMs: number | null;
-  firstTokenEgressMs: number | null;
+  responseReadyMs: number | null;
+  firstSocketSendMs: number | null;
   bargeInAbortMs: number | null;
   replanMs: number | null;
   sttToWsIngressStatus: 'UNAVAILABLE_NO_PROVIDER_CLOCK';
@@ -197,8 +220,32 @@ export interface EscalationHandoffPayload {
   escalationQueue: string;
   verifiedFacts: string[];
   unverifiedQuestions: string[];
-  truncatedUtterances: Array<{ turnEpoch: number; heard: string; discarded: string }>;
+  truncatedUtterances: Array<{
+    turnEpoch: number;
+    heard: string;
+    discarded: string;
+    truncationMode?: InterruptTruncationMode;
+  }>;
   createdAtIso: string;
+}
+
+export interface HandoffCallbackOutcome {
+  status:
+    | 'DIAL_INSTRUCTED_DESK'
+    | 'NO_TRANSFER_NUMBER_HANGUP'
+    | 'ORDINARY_CALL_END'
+    | 'MISSING_ESCALATION_HANDOFF_DATA'
+    | 'RECONCILIATION_MISMATCH'
+    | 'MALFORMED_HANDOFF_DATA';
+  reconciled: boolean;
+  ruleId: string | null;
+  escalationQueue: string | null;
+  shipmentId: string | null;
+  sessionId: string | null;
+  payloadDigest: string | null;
+  dialTargetConfigured: boolean;
+  twimlIssued: string;
+  receivedAtIso: string;
 }
 
 export interface ShipmentRecord {
@@ -210,6 +257,7 @@ export interface ShipmentRecord {
   isColdChain: boolean;
   allowedTempRangeC: [number, number];
   currentTempC: number;
+  callerReportedTempC?: number;
   excursionDurationMin: number;
   assignedFacility: string;
   assignedBay: string;
@@ -226,6 +274,7 @@ export interface DockSlotRecord {
 }
 
 export interface FreightLedgerState {
+  version: number;
   shipments: Record<string, ShipmentRecord>;
   dockSlots: DockSlotRecord[];
 }
@@ -233,8 +282,10 @@ export interface FreightLedgerState {
 export interface CallSessionState {
   sessionId: string;
   callSid: string;
+  stateVersion: number;
   provenance: ProvenanceMode;
   plannerMode: PlannerMode;
+  epochLedgerMode: EpochLedgerMode;
   status: 'IDLE' | 'CONNECTED' | 'STREAMING' | 'INTERRUPTED' | 'ESCALATED' | 'ENDED';
   activeEpoch: number;
   language: LanguageCode;
@@ -251,6 +302,8 @@ export interface CallSessionState {
   guardDecisions: CommitmentGuardDecision[];
   latencies: LatencySample[];
   handoff: EscalationHandoffPayload | null;
+  handoffOutcome: HandoffCallbackOutcome | null;
   ledger: FreightLedgerState;
   errors: string[];
+  diagnostics: string[];
 }

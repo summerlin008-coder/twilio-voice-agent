@@ -1,10 +1,10 @@
 # PortRelay — Design Specification (`DESIGN_SPEC.md`)
 
-## 1. Benchmark Calibration (Mobbin + Twilio Docs + LiveKit Agents)
-Visual tokens and structural hierarchy calibrated from captured screenshots in `screenshots/benchmarks/`:
-- **Mobbin Web (`mobbin_web.png`, `mobbin_web_grid.png`)**: Single-row top header (`<= 52px`), compact pill segmented mode switch, generous whitespace around focal workspaces, zero decorative shadows.
-- **Twilio ConversationRelay Docs (`twilio_docs_relay.png`)**: Deep marine-slate navigation rail, high-contrast monospace protocol payload pane, crisp crimson Twilio signal accent reserved strictly for active voice/interrupt indicators.
-- **LiveKit Agents (`livekit_agents.png`)**: Matte graphite surfaces separated by subtle `1px` hairline borders, high-legibility white/slate typographic contrast, zero card drop-shadow clutter.
+## 1. Benchmark Calibration (Mobbin Public Web UIs)
+Visual tokens, layout hierarchy, and density rules calibrated directly from captured Mobbin public Web screenshots (inspected via `read_file` in session `screenshots/benchmark_mobbin_*.png`):
+- **Mobbin Communication — Telegram Web (`benchmark_mobbin_communication.png`)**: Dual-pane real-time communication structure pairing a scannable left activity/session stream with a high-focus active call surface; clear active-call timer (`tabular-nums`) and high-contrast crimson call-termination CTA reserved exclusively for live call control (`end call` / `interrupt`).
+- **Mobbin Developer Tools — Better Stack & Databricks (`benchmark_mobbin_devtools.png`)**: Deep charcoal-slate operational workbench (`#0B1117` / `#111922`) with `1px` structural hairlines, zero card drop shadows, single crimson semantic status dot (`• Ongoing`), quiet metadata labels, and monospace millisecond query/latency durations (`967 ms`, `274 ms`).
+- **Mobbin Admin Dashboard — Clerk Dark Mode & Okta (`benchmark_mobbin_admin_dashboard.png`)**: Restrained obsidian/slate surface hierarchy with high-legibility white/slate text contrast, compact single-row top navigation, crisp aligned tabular records, and zero decorative background gradients.
 
 ## 2. Color Tokens (6 Named Tokens)
 | Token | Hex | Role |
@@ -13,7 +13,7 @@ Visual tokens and structural hierarchy calibrated from captured screenshots in `
 | `--bg-surface` | `#111922` | Control panels, inspection tables, sticky right call rail |
 | `--bg-well` | `#080D12` | Monospace WebSocket frame inspector, TwiML XML block, DTMF keypad |
 | `--border-hairline` | `#1F2D3B` | `1px` structural grid dividers (zero drop shadows) |
-| `--cta-cobalt` | `#2F81F7` | Primary interactive actions (`Run WS Harness`, `Send Prompt`, `Copy TwiML`) |
+| `--cta-cobalt` | `#2F81F7` | Accent strokes, links, focus rings (with `#1B5CD4` primary button fill for `5.95:1` WCAG AA white-text contrast) |
 | `--signal-crimson` | `#F22F46` | Semantic Twilio Live / Barge-In Interrupt / Critical Escalation signal |
 
 Additional Semantic Pair:

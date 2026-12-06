@@ -20,8 +20,12 @@ PortRelay is a real-time voice dispatch agent and live WebSocket protocol teleme
 
 ## How Structured Cold-Chain & Dock Verification Works
 
-- **Verbal Commitment Guard (`src/engine/commitmentGuard.ts`)**: Prevents hallucinated operational promises. Any claimed dock bay assignment (`Bay 6 is confirmed`), customs clearance, or thermal waiver must match an authoritative, non-expired `ToolVerificationReceipt` generated inside the exact active `turnEpoch`. Autonomous GDP thermal excursion waivers are unconditionally blocked and routed to QA escalation.
-- **Deterministic Escalation Handoff (`src/engine/escalationEngine.ts`)**: Escalates deterministically under explicit rules (`ESC_CRITICAL_THERMAL`, `ESC_CBP_EXAM_HOLD`, `ESC_REPEATED_VERIFICATION_FAIL`, `ESC_CALLER_REQUESTED_AGENT`, `ESC_PLATFORM_ERROR`), emitting `{ type: "end", handoffData }` for Twilio `<Connect action="/twiml/handoff">`.
+- **Authoritative Verbal Commitment Guard (`src/engine/commitmentGuard.ts`)**: Prevents hallucinated operational promises via a fail-closed output contract:
+  - Operational/receipt-bearing turns render deterministically from same-epoch `ToolVerificationReceipt` records without ungrounded LLM improvisation.
+  - Non-mutating dock availability inquiries (`check_dock_availability`: `SLOT_AVAILABLE_UNRESERVED`, `SLOT_ALREADY_ASSIGNED`, `SLOT_CONFLICT`) remain strictly read-only until explicit commitment is requested.
+  - Receipt-free turns separate stateless conversational greetings from action-bound baselines, blocking unverified claims (`BLOCKED_UNVERIFIED`), spelled-out/invented telemetry, and ungrounded cross-shipment references.
+- **Deterministic Escalation Handoff (`src/engine/escalationEngine.ts`)**: Escalates deterministically under strict 5-rule precedence (`ESC_CRITICAL_THERMAL` > `ESC_CBP_EXAM_HOLD` > `ESC_REPEATED_VERIFICATION_FAIL` > `ESC_PLATFORM_ERROR` > `ESC_CALLER_REQUESTED_AGENT`) with clause-scoped negation defense, emitting `{ type: "end", handoffData }` for Twilio `<Connect action="/twiml/handoff">` reconciled by SHA-256 canonical payload digest.
+- **Four Inspectable Protocol Scenarios (`src/engine/scenarios.ts`)**: `barge-in-reroute`, `bilingual-waiver-escalation`, `bay-conflict-recovery`, and `interrupt-alignment-mismatch` (`ALIGNMENT_UNKNOWN` diagnostic rendering).
 
 ![Bilingual Escalation Handoff](./docs/screenshots/escalation_handoff.png)
 

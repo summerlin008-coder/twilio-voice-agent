@@ -15,7 +15,9 @@ function summarizePayload(event: ProtocolFrameEvent): string {
     case 'prompt':
       return p.voicePrompt ?? p.text ?? '';
     case 'interrupt':
-      return `heard="${p.utteranceUntilInterrupt}" (${p.durationUntilInterruptMs ?? 0} ms)`;
+      return `heard="${p.utteranceUntilInterrupt}" (${
+        typeof p.durationUntilInterruptMs === 'number' ? `${p.durationUntilInterruptMs} ms` : 'duration N/A'
+      })`;
     case 'dtmf':
       return `digit="${p.digit}"`;
     case 'error':
@@ -35,11 +37,16 @@ function summarizePayload(event: ProtocolFrameEvent): string {
 
 function formatInspectorPayload(event: ProtocolFrameEvent): string {
   const payload = event.payload;
+  const deliveryPrefix =
+    event.direction === 'outbound' && event.deliveryState
+      ? { deliveryState: event.deliveryState }
+      : {};
   if (payload.type === 'end' && payload.handoffData) {
     try {
       const parsedHandoff = JSON.parse(payload.handoffData) as unknown;
       return JSON.stringify(
         {
+          ...deliveryPrefix,
           type: 'end',
           handoffDataParsed: parsedHandoff,
         },
@@ -47,10 +54,10 @@ function formatInspectorPayload(event: ProtocolFrameEvent): string {
         2
       );
     } catch {
-      return JSON.stringify(payload, null, 2);
+      return JSON.stringify({ ...deliveryPrefix, ...payload }, null, 2);
     }
   }
-  return JSON.stringify(payload, null, 2);
+  return JSON.stringify({ ...deliveryPrefix, ...payload }, null, 2);
 }
 
 export function FrameStreamPanel({ frames }: Props) {
@@ -62,13 +69,30 @@ export function FrameStreamPanel({ frames }: Props) {
     if (filter === 'outbound') return f.direction === 'outbound';
     if (filter === 'interrupt') return f.frameType === 'interrupt';
     if (filter === 'control') {
-      return f.frameType === 'setup' || f.frameType === 'language' || f.frameType === 'end' || f.frameType === 'dtmf';
+      return (
+        f.frameType === 'setup' ||
+        f.frameType === 'language' ||
+        f.frameType === 'end' ||
+        f.frameType === 'dtmf'
+      );
     }
     return true;
   });
 
-  const activeFrame =
-    filtered.find((f) => f.seq === selectedSeq) ?? filtered.at(-1) ?? null;
+  // Default selection prefers the latest interrupt/end frame when available so key evidence is immediately visible
+  const defaultFrame =
+    [...filtered].reverse().find((f) => f.frameType === 'interrupt' || f.frameType === 'end') ??
+    filtered.at(-1) ??
+    null;
+  const activeFrame = filtered.find((f) => f.seq === selectedSeq) ?? defaultFrame;
+
+  const enqueuedCount = frames.filter(
+    (f) => f.direction === 'outbound' && f.deliveryState === 'ENQUEUED_WS'
+  ).length;
+  const droppedCount = frames.filter(
+    (f) => f.direction === 'outbound' && f.deliveryState === 'DROPPED_STALE'
+  ).length;
+  const outboundCount = frames.filter((f) => f.direction === 'outbound').length;
 
   return (
     <div className="panel">
@@ -76,7 +100,8 @@ export function FrameStreamPanel({ frames }: Props) {
         <div>
           <h2 className="panel-title">ConversationRelay WebSocket Frame Stream</h2>
           <span className="panel-subtitle tabular">
-            {frames.length} captured frames
+            {frames.length} recorded frames ({enqueuedCount}/{outboundCount} outbound WS enqueued
+            {droppedCount > 0 ? `, ${droppedCount} dropped` : ''})
           </span>
         </div>
         <div className="filter-row">

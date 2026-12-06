@@ -13,7 +13,7 @@ export interface ProtocolScenario {
 }
 
 /**
- * Three deterministic ConversationRelay protocol test scripts used by the explicit
+ * Deterministic ConversationRelay protocol test scripts used by the explicit
  * LOCAL WEBSOCKET PROTOCOL HARNESS and OFFLINE PROTOCOL REPLAY modes.
  * Session & call identifiers use `HARNESS-LOCAL-*` prefixes (never fabricated Twilio `CA...` SIDs).
  */
@@ -26,7 +26,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
     steps: [
       {
         label: 'Twilio ConversationRelay setup handshake',
-        delayMs: 60,
+        delayMs: 50,
         frame: {
           type: 'setup',
           sessionId: 'HARNESS-LOCAL-SESS-88412',
@@ -38,7 +38,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
       },
       {
         label: 'Caller states shipment SHP-88412 status check',
-        delayMs: 120,
+        delayMs: 90,
         frame: {
           type: 'prompt',
           voicePrompt: 'Check shipment 88412 status and customs hold at Long Beach.',
@@ -49,16 +49,37 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
       },
       {
         label: 'Caller barges in mid-sentence (utteranceUntilInterrupt)',
-        delayMs: 140,
+        delayMs: 90,
         frame: {
           type: 'interrupt',
-          utteranceUntilInterrupt: 'Verified dispatch record: SHP-88412',
+          utteranceUntilInterrupt:
+            'Verified dispatch record: SHP-88412 (Oncology Biologics (2-8°C)) at Long Beach Terminal B, Bay 4,',
           durationUntilInterruptMs: 840,
         },
       },
       {
+        label: 'Caller verifies carrier PIN via DTMF keypad',
+        delayMs: 40,
+        frame: { type: 'dtmf', digit: '4' },
+      },
+      {
+        label: 'DTMF digit 4',
+        delayMs: 30,
+        frame: { type: 'dtmf', digit: '4' },
+      },
+      {
+        label: 'DTMF digit 9',
+        delayMs: 30,
+        frame: { type: 'dtmf', digit: '9' },
+      },
+      {
+        label: 'DTMF digit 2 (completes carrier PIN)',
+        delayMs: 50,
+        frame: { type: 'dtmf', digit: '2' },
+      },
+      {
         label: 'Caller sends reroute + live temperature spike',
-        delayMs: 120,
+        delayMs: 110,
         frame: {
           type: 'prompt',
           voicePrompt:
@@ -67,26 +88,6 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
           last: true,
           confidence: 0.94,
         },
-      },
-      {
-        label: 'Caller verifies carrier PIN via DTMF keypad',
-        delayMs: 110,
-        frame: { type: 'dtmf', digit: '4' },
-      },
-      {
-        label: 'DTMF digit 4',
-        delayMs: 60,
-        frame: { type: 'dtmf', digit: '4' },
-      },
-      {
-        label: 'DTMF digit 9',
-        delayMs: 60,
-        frame: { type: 'dtmf', digit: '9' },
-      },
-      {
-        label: 'DTMF digit 2 (completes carrier PIN)',
-        delayMs: 80,
-        frame: { type: 'dtmf', digit: '2' },
       },
     ],
   },
@@ -98,7 +99,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
     steps: [
       {
         label: 'ConversationRelay setup handshake',
-        delayMs: 60,
+        delayMs: 50,
         frame: {
           type: 'setup',
           sessionId: 'HARNESS-LOCAL-SESS-90241',
@@ -109,7 +110,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
       },
       {
         label: 'Caller checks produce shipment 90241',
-        delayMs: 120,
+        delayMs: 90,
         frame: {
           type: 'prompt',
           voicePrompt: 'Checking customs hold for shipment 90241 at Otay Mesa.',
@@ -120,7 +121,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
       },
       {
         label: 'Caller switches to Spanish and asks for thermal waiver',
-        delayMs: 150,
+        delayMs: 110,
         frame: {
           type: 'prompt',
           voicePrompt:
@@ -140,7 +141,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
     steps: [
       {
         label: 'ConversationRelay setup handshake',
-        delayMs: 60,
+        delayMs: 50,
         frame: {
           type: 'setup',
           sessionId: 'HARNESS-LOCAL-SESS-77105',
@@ -151,7 +152,7 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
       },
       {
         label: 'Caller requests occupied Bay 4 at Oakland Gate 4',
-        delayMs: 120,
+        delayMs: 90,
         frame: {
           type: 'prompt',
           voicePrompt: 'Assign shipment 77105 to Port of Oakland Gate 4 Bay 4.',
@@ -162,13 +163,52 @@ export const PROTOCOL_SCENARIOS: ProtocolScenario[] = [
       },
       {
         label: 'Caller switches request to available Bay 11',
-        delayMs: 120,
+        delayMs: 100,
         frame: {
           type: 'prompt',
           voicePrompt: 'Okay, reserve Bay 11 at Port of Oakland Gate 4 for shipment 77105.',
           lang: 'en-US',
           last: true,
           confidence: 0.97,
+        },
+      },
+    ],
+  },
+  {
+    id: 'interrupt-alignment-mismatch',
+    title: 'Interrupt Alignment Mismatch Check',
+    subtitle: 'Simulates STT/TTS drift where provider utteranceUntilInterrupt fails prefix alignment (honest disclosure)',
+    shipmentId: 'SHP-88412',
+    steps: [
+      {
+        label: 'ConversationRelay setup handshake',
+        delayMs: 50,
+        frame: {
+          type: 'setup',
+          sessionId: 'HARNESS-LOCAL-SESS-DRIFT',
+          callSid: 'HARNESS-LOCAL-CALL-DRIFT',
+          from: 'HARNESS-CALLER-04',
+          to: 'HARNESS-DISPATCH-LINE',
+        },
+      },
+      {
+        label: 'Caller requests status for shipment 88412',
+        delayMs: 90,
+        frame: {
+          type: 'prompt',
+          voicePrompt: 'Check shipment 88412 status.',
+          lang: 'en-US',
+          last: true,
+          confidence: 0.91,
+        },
+      },
+      {
+        label: 'Provider reports unaligned heard phrase',
+        delayMs: 90,
+        frame: {
+          type: 'interrupt',
+          utteranceUntilInterrupt: 'Hold on, re-check customs docs',
+          durationUntilInterruptMs: 620,
         },
       },
     ],

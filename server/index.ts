@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import OpenAI from 'openai';
@@ -7,8 +8,17 @@ import {
   ConversationRelayOrchestrator,
   type OptionalLlmEnhancer,
 } from '../src/engine/agentOrchestrator.js';
+import {
+  createInitialFreightLedger,
+  type FreightLedgerSnapshot,
+} from '../src/engine/freightLedger.js';
+import { parseInboundRelayMessage } from '../src/engine/protocol.js';
 import { PROTOCOL_SCENARIOS } from '../src/engine/scenarios.js';
-import type { CallSessionState, ProvenanceMode } from '../src/engine/types.js';
+import type {
+  CallSessionState,
+  HandoffCallbackOutcome,
+  ProvenanceMode,
+} from '../src/engine/types.js';
 
 export interface ServerConfig {
   port: number;
@@ -25,6 +35,7 @@ export interface ServerConfig {
   openaiVoiceModel: string;
   handoffTransferNumber: string;
   allowLocalHarness: boolean;
+  requirePinForDockMutation: boolean;
 }
 
 const MAX_HTTP_BODY_BYTES = 64 * 1024;
@@ -46,16 +57,30 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ServerC
     openaiVoiceModel: (env.OPENAI_VOICE_MODEL ?? 'gpt-4o-mini').trim(),
     handoffTransferNumber: (env.HANDOFF_TRANSFER_NUMBER ?? '').trim(),
     allowLocalHarness: (env.ALLOW_LOCAL_HARNESS ?? 'true').toLowerCase() !== 'false',
+    requirePinForDockMutation: (env.REQUIRE_PIN_FOR_DOCK ?? 'false').toLowerCase() === 'true',
   };
 }
 
-function isLoopbackRemote(remoteAddress: string | undefined): boolean {
+function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
+  const remoteAddress = req.socket.remoteAddress;
   if (!remoteAddress) return false;
-  return (
+  const isLoopbackAddr =
     remoteAddress === '127.0.0.1' ||
     remoteAddress === '::1' ||
-    remoteAddress === '::ffff:127.0.0.1'
-  );
+    remoteAddress === '::ffff:127.0.0.1';
+  if (!isLoopbackAddr) return false;
+  if (req.headers['x-forwarded-for'] || req.headers.forwarded) return false;
+  return true;
+}
+
+function isAllowedLoopbackOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+  } catch {
+    return false;
+  }
 }
 
 function readRawBody(req: http.IncomingMessage): Promise<string> {
@@ -104,18 +129,40 @@ function validateTwilioRequest(
   return twilio.validateRequest(config.twilioAuthToken, signature, altUrl, params);
 }
 
+export function redactLedgerForTelemetry(ledger: FreightLedgerSnapshot): FreightLedgerSnapshot {
+  const copy = structuredClone(ledger);
+  for (const shp of Object.values(copy.shipments)) {
+    shp.carrierPin = '****';
+  }
+  return copy;
+}
+
+export function redactSessionForTelemetry(snapshot: CallSessionState): CallSessionState {
+  const copy = structuredClone(snapshot);
+  copy.ledger = redactLedgerForTelemetry(copy.ledger);
+  return copy;
+}
+
 function buildOpenAiEnhancer(config: ServerConfig): OptionalLlmEnhancer | undefined {
   if (!config.openaiApiKey) {
     return undefined;
   }
   const client = new OpenAI({ apiKey: config.openaiApiKey });
 
-  return async ({ session, promptText, verifiedReceipts, baselinePlan, signal }) => {
+  // Streams deltas internally to measure genuine OpenAI TTFT while buffering the short
+  // 2-sentence candidate so the synchronous Verbal Commitment Guard validates the full
+  // utterance before ConversationRelay TTS speaks any word (safety-over-partial-leakage).
+  return async ({ session, promptText, verifiedReceipts, baselinePlan, heardTranscriptContext, signal }) => {
     const t0 = performance.now();
     const receiptLines =
       verifiedReceipts.length > 0
         ? verifiedReceipts.map((r) => `- ${r.tool}: ${r.authoritativeStatus} (${r.summary})`).join('\n')
         : '- No tool receipt generated for this turn.';
+
+    const heardHistoryLines = heardTranscriptContext
+      .slice(-4)
+      .map((entry) => `- [Epoch ${entry.turnEpoch}] ${entry.speaker}: ${entry.text}`)
+      .join('\n');
 
     const stream = await client.chat.completions.create(
       {
@@ -127,12 +174,12 @@ function buildOpenAiEnhancer(config: ServerConfig): OptionalLlmEnhancer | undefi
           {
             role: 'system',
             content:
-              'You are PortRelay, a concise cross-border freight & cold-chain voice dispatcher. Reply in max 2 short spoken sentences suitable for TTS. NEVER invent bay reservations, customs clearance, or waivers not explicitly verified in tool receipts below. Match language: ' +
+              'You are PortRelay, a concise cross-border freight & cold-chain voice dispatcher. Reply in max 2 short spoken sentences suitable for TTS. Preserve every verified constraint, hold status, conflict, or PIN requirement from the baseline draft. NEVER invent bay reservations, customs clearance, or waivers. Match language: ' +
               session.language,
           },
           {
             role: 'user',
-            content: `Caller said: "${promptText}"\nVerified Tool Receipts:\n${receiptLines}\nGrounded fallback draft: "${baselinePlan}"`,
+            content: `Heard Call History (unsaid interrupted tails excluded):\n${heardHistoryLines || '(none)'}\n\nCaller just said: "${promptText}"\nVerified Tool Receipts:\n${receiptLines}\nTyped Grounded Baseline: "${baselinePlan}"`,
           },
         ],
       },
@@ -198,14 +245,16 @@ export interface PortRelayServerHandle {
   port: number;
   close: () => Promise<void>;
   getSessions: () => CallSessionState[];
+  getSharedLedger: () => FreightLedgerSnapshot;
 }
 
 export async function createPortRelayServer(
-  customConfig?: Partial<ServerConfig>
+  customConfig?: Partial<ServerConfig> & { llmEnhancerOverride?: OptionalLlmEnhancer }
 ): Promise<PortRelayServerHandle> {
+  const { llmEnhancerOverride, ...configOverrides } = customConfig ?? {};
   const config: ServerConfig = {
     ...loadConfigFromEnv(),
-    ...customConfig,
+    ...configOverrides,
   };
 
   if (config.publicDomain && config.twilioValidateSignature && !config.twilioAuthToken) {
@@ -214,22 +263,50 @@ export async function createPortRelayServer(
     );
   }
 
-  const sessions = new Map<string, CallSessionState>();
+  let sharedYardLedger = createInitialFreightLedger();
+  const sessionHistory = new Map<string, CallSessionState>();
+  // Tracks monotonic stateVersion high-water marks across MAX_RETAINED_SESSIONS eviction
+  const sessionHighWaterVersion = new Map<string, number>();
+  const activeOrchestrators = new Map<
+    string,
+    { ownerToken: string; orchestrator: ConversationRelayOrchestrator; useShared: boolean }
+  >();
+  const sessionListeners = new Map<string, Set<(s: CallSessionState) => void>>();
   const telemetryClients = new Set<WebSocket>();
-  const llmEnhancer = buildOpenAiEnhancer(config);
+  const llmEnhancer = llmEnhancerOverride ?? buildOpenAiEnhancer(config);
 
   const retainSession = (snapshot: CallSessionState) => {
-    sessions.delete(snapshot.sessionId);
-    sessions.set(snapshot.sessionId, snapshot);
-    while (sessions.size > MAX_RETAINED_SESSIONS) {
-      const oldestKey = sessions.keys().next().value;
-      if (oldestKey) sessions.delete(oldestKey);
+    const prevHw = sessionHighWaterVersion.get(snapshot.sessionId) ?? -1;
+    if (snapshot.stateVersion > prevHw) {
+      sessionHighWaterVersion.set(snapshot.sessionId, snapshot.stateVersion);
+    }
+    sessionHistory.delete(snapshot.sessionId);
+    sessionHistory.set(snapshot.sessionId, snapshot);
+    while (sessionHistory.size > MAX_RETAINED_SESSIONS) {
+      const oldestKey = sessionHistory.keys().next().value;
+      if (oldestKey) {
+        sessionHistory.delete(oldestKey);
+      }
     }
   };
 
   const broadcastSession = (snapshot: CallSessionState) => {
-    retainSession(snapshot);
-    const envelope = JSON.stringify({ type: 'session_update', session: snapshot });
+    const existing = sessionHistory.get(snapshot.sessionId);
+    if (existing && existing.stateVersion > snapshot.stateVersion) {
+      return;
+    }
+
+    const safeSnapshot = redactSessionForTelemetry(snapshot);
+    retainSession(safeSnapshot);
+
+    const listeners = sessionListeners.get(safeSnapshot.sessionId);
+    if (listeners) {
+      for (const cb of listeners) {
+        cb(safeSnapshot);
+      }
+    }
+
+    const envelope = JSON.stringify({ type: 'session_update', session: safeSnapshot });
     for (const client of telemetryClients) {
       if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 1_000_000) {
         client.send(envelope);
@@ -240,7 +317,11 @@ export async function createPortRelayServer(
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
 
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const origin = req.headers.origin;
+    if (origin && isAllowedLoopbackOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Twilio-Signature');
 
@@ -260,8 +341,9 @@ export async function createPortRelayServer(
           twilioValidateSignature: config.twilioValidateSignature,
           openaiConfigured: Boolean(config.openaiApiKey),
           publicDomainConfigured: Boolean(config.publicDomain),
-          plannerMode: config.openaiApiKey ? 'OPENAI_STREAMING' : 'DETERMINISTIC_POLICY_PLANNER',
-          activeSessionCount: sessions.size,
+          plannerMode: config.openaiApiKey || llmEnhancerOverride ? 'OPENAI_STREAMING' : 'DETERMINISTIC_POLICY_PLANNER',
+          activeSessionCount: activeOrchestrators.size,
+          retainedSessionCount: sessionHistory.size,
         })
       );
       return;
@@ -283,9 +365,8 @@ export async function createPortRelayServer(
       const expectedUrl = `${useTls ? 'https' : 'http'}://${effectiveHost}${reqUrl.pathname}${reqUrl.search}`;
       const sig = req.headers['x-twilio-signature'] as string | undefined;
 
-      // Require signature when enabled; allow unauthenticated local GET preview only when loopback & no auth token
       const allowLocalPreview =
-        req.method === 'GET' && !config.publicDomain && !config.twilioAuthToken && isLoopbackRemote(req.socket.remoteAddress);
+        req.method === 'GET' && !config.publicDomain && !config.twilioAuthToken && isDirectLoopbackRequest(req);
 
       if (!allowLocalPreview && !validateTwilioRequest(config, sig, expectedUrl, params)) {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
@@ -322,55 +403,203 @@ export async function createPortRelayServer(
       }
 
       const VoiceResponse = twilio.twiml.VoiceResponse;
-      const vr = new VoiceResponse();
 
-      let isEscalation = false;
-      if (params.HandoffData) {
+      // Parse incoming HandoffData BEFORE checking replay so changed payloads never reuse prior <Dial>
+      let parsedRuleId: string | null = null;
+      let parsedQueue: string | null = null;
+      let parsedShipmentId: string | null = null;
+      let parsedSessionId: string | null = null;
+      let incomingDigest: string | null = null;
+      let malformedHandoff = false;
+
+      const hasHandoffData = Boolean(params.HandoffData && params.HandoffData.trim().length > 0);
+      if (hasHandoffData) {
         try {
-          const parsedHandoff = JSON.parse(params.HandoffData) as { ruleId?: string };
-          isEscalation = Boolean(parsedHandoff.ruleId);
+          const parsedHandoff = JSON.parse(params.HandoffData) as Record<string, unknown>;
+          if (
+            typeof parsedHandoff.ruleId === 'string' &&
+            parsedHandoff.ruleId.trim().length > 0 &&
+            typeof parsedHandoff.escalationQueue === 'string' &&
+            parsedHandoff.escalationQueue.trim().length > 0 &&
+            typeof parsedHandoff.sessionId === 'string' &&
+            parsedHandoff.sessionId.trim().length > 0
+          ) {
+            parsedRuleId = parsedHandoff.ruleId.trim();
+            parsedQueue = parsedHandoff.escalationQueue.trim();
+            parsedShipmentId =
+              typeof parsedHandoff.shipmentId === 'string' ? parsedHandoff.shipmentId : null;
+            parsedSessionId = parsedHandoff.sessionId.trim();
+            // Canonical SHA-256 digest of all parsed HandoffData keys sorted deterministically
+            const canonicalKeys = Object.keys(parsedHandoff).sort();
+            const canonicalPayload: Record<string, unknown> = {};
+            for (const k of canonicalKeys) {
+              canonicalPayload[k] = parsedHandoff[k];
+            }
+            incomingDigest = crypto
+              .createHash('sha256')
+              .update(JSON.stringify(canonicalPayload))
+              .digest('hex');
+          } else {
+            malformedHandoff = true;
+          }
         } catch {
-          isEscalation = false;
+          malformedHandoff = true;
         }
       }
 
-      if (isEscalation && config.handoffTransferNumber) {
-        vr.say('Connecting you to the PortRelay senior customs and cold chain desk now.');
+      const matchingSessions = params.CallSid
+        ? Array.from(sessionHistory.values()).filter((s) => s.callSid === params.CallSid)
+        : [];
+      const primarySession = matchingSessions[0] ?? null;
+
+      // Digest-bound replay: ONLY replay persisted TwiML if full canonical payload digest matches
+      if (primarySession?.handoffOutcome) {
+        const prev = primarySession.handoffOutcome;
+        const identicalRetry =
+          !malformedHandoff &&
+          prev.payloadDigest === incomingDigest &&
+          prev.ruleId === parsedRuleId &&
+          prev.escalationQueue === parsedQueue &&
+          prev.shipmentId === parsedShipmentId &&
+          prev.sessionId === parsedSessionId;
+
+        if (identicalRetry) {
+          res.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
+          res.end(prev.twimlIssued);
+          return;
+        }
+
+        const rejectVr = new VoiceResponse();
+        rejectVr.say('Handoff replay rejected due to payload mismatch.');
+        rejectVr.hangup();
+        res.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
+        res.end(rejectVr.toString());
+        return;
+      }
+
+      const vr = new VoiceResponse();
+      const storedHandoff = primarySession?.handoff ?? null;
+      const missingStoredEscalationPayload =
+        !hasHandoffData && primarySession !== null && primarySession.status === 'ESCALATED' && storedHandoff !== null;
+
+      let storedDigest: string | null = null;
+      if (storedHandoff) {
+        const storedObj = storedHandoff as unknown as Record<string, unknown>;
+        const storedKeys = Object.keys(storedObj).sort();
+        const canonicalStored: Record<string, unknown> = {};
+        for (const k of storedKeys) {
+          canonicalStored[k] = storedObj[k];
+        }
+        storedDigest = crypto
+          .createHash('sha256')
+          .update(JSON.stringify(canonicalStored))
+          .digest('hex');
+      }
+
+      const reconciledEscalation =
+        hasHandoffData &&
+        !malformedHandoff &&
+        primarySession !== null &&
+        matchingSessions.length === 1 &&
+        primarySession.status === 'ESCALATED' &&
+        storedHandoff !== null &&
+        storedDigest !== null &&
+        incomingDigest === storedDigest;
+
+      let outcomeStatus: HandoffCallbackOutcome['status'] = 'ORDINARY_CALL_END';
+
+      if (malformedHandoff) {
+        outcomeStatus = 'MALFORMED_HANDOFF_DATA';
+        vr.say('Dispatch handoff metadata was malformed. Logging fallback notice and closing call.');
+        vr.hangup();
+      } else if (missingStoredEscalationPayload) {
+        outcomeStatus = 'MISSING_ESCALATION_HANDOFF_DATA';
+        vr.say('Escalated call ended without HandoffData. Logged for manual dispatch follow-up.');
+        vr.hangup();
+      } else if (hasHandoffData && !reconciledEscalation) {
+        outcomeStatus = 'RECONCILIATION_MISMATCH';
+        vr.say('Handoff reconciliation mismatch. Automated transfer blocked and logged for manual dispatch review.');
+        vr.hangup();
+      } else if (reconciledEscalation && config.handoffTransferNumber) {
+        outcomeStatus = 'DIAL_INSTRUCTED_DESK';
+        vr.say(
+          `Connecting you to the PortRelay ${parsedQueue ?? 'senior dispatch'} desk${parsedShipmentId ? ` for ${parsedShipmentId}` : ''}.`
+        );
         vr.dial(config.handoffTransferNumber);
-      } else if (isEscalation) {
-        vr.say('Escalation summary logged. No external transfer number is configured in this environment.');
+      } else if (reconciledEscalation) {
+        outcomeStatus = 'NO_TRANSFER_NUMBER_HANGUP';
+        vr.say(
+          `Escalation summary logged for ${parsedQueue ?? 'dispatch desk'}. No external transfer number is configured in this environment.`
+        );
         vr.hangup();
       } else {
+        outcomeStatus = 'ORDINARY_CALL_END';
         vr.hangup();
       }
 
+      const twimlIssued = vr.toString();
       res.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
-      res.end(vr.toString());
+      res.end(twimlIssued);
 
-      if (params.CallSid) {
-        for (const s of sessions.values()) {
-          if (s.callSid === params.CallSid) {
-            const updated: CallSessionState = {
-              ...s,
-              status: 'ENDED',
-              endedAtIso: new Date().toISOString(),
-            };
-            broadcastSession(updated);
-          }
+      const nowIso = new Date().toISOString();
+      const outcome: HandoffCallbackOutcome = {
+        status: outcomeStatus,
+        reconciled: hasHandoffData
+          ? reconciledEscalation
+          : !malformedHandoff && !missingStoredEscalationPayload,
+        ruleId: parsedRuleId,
+        escalationQueue: parsedQueue,
+        shipmentId: parsedShipmentId,
+        sessionId: parsedSessionId,
+        payloadDigest: incomingDigest,
+        dialTargetConfigured: Boolean(config.handoffTransferNumber),
+        twimlIssued,
+        receivedAtIso: nowIso,
+      };
+
+      for (const s of matchingSessions) {
+        const activeEntry = activeOrchestrators.get(s.sessionId);
+        if (activeEntry) {
+          const updated = activeEntry.orchestrator.recordHandoffOutcome(outcome);
+          broadcastSession(updated);
+        } else if (!s.handoffOutcome) {
+          const updated: CallSessionState = {
+            ...s,
+            stateVersion: s.stateVersion + 1,
+            status: s.status === 'ESCALATED' ? 'ESCALATED' : 'ENDED',
+            endedAtIso: s.endedAtIso ?? nowIso,
+            handoffOutcome: outcome,
+          };
+          broadcastSession(updated);
         }
       }
       return;
     }
 
-    if (!isLoopbackRemote(req.socket.remoteAddress)) {
+    if (!isDirectLoopbackRequest(req) || !isAllowedLoopbackOrigin(req.headers.origin)) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Local workbench endpoints restricted to loopback origin' }));
+      res.end(JSON.stringify({ error: 'Local workbench endpoints restricted to direct loopback origin' }));
       return;
     }
 
     if (reqUrl.pathname === '/api/sessions' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ sessions: Array.from(sessions.values()) }));
+      res.end(JSON.stringify({ sessions: Array.from(sessionHistory.values()) }));
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/ledger/reset' && req.method === 'POST') {
+      const hasActiveSharedCalls = Array.from(activeOrchestrators.values()).some(
+        (entry) => entry.useShared && !entry.orchestrator.isTerminal()
+      );
+      if (hasActiveSharedCalls) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Cannot reset shared ledger while active shared calls are running' }));
+        return;
+      }
+      sharedYardLedger = createInitialFreightLedger();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, ledger: redactLedgerForTelemetry(sharedYardLedger) }));
       return;
     }
 
@@ -414,7 +643,7 @@ export async function createPortRelayServer(
     ws.send(
       JSON.stringify({
         type: 'sessions_list',
-        sessions: Array.from(sessions.values()),
+        sessions: Array.from(sessionHistory.values()),
       })
     );
     ws.on('close', () => {
@@ -422,39 +651,124 @@ export async function createPortRelayServer(
     });
   });
 
-  const attachOrchestrator = (ws: WebSocket, provenance: ProvenanceMode) => {
-    const tempId = `HARNESS-LOCAL-${Date.now().toString(36)}`;
-    const orchestrator = new ConversationRelayOrchestrator({
+  const attachOrchestrator = (
+    ws: WebSocket,
+    provenance: ProvenanceMode,
+    useSharedAuthority: boolean,
+    deterministicOnly = false
+  ) => {
+    const ownerToken = crypto.randomUUID();
+    const tempId = `HARNESS-LOCAL-${ownerToken.slice(0, 8).toUpperCase()}`;
+    let orchestrator = new ConversationRelayOrchestrator({
       sessionId: tempId,
       callSid: tempId,
       provenance,
-      plannerMode: llmEnhancer ? 'OPENAI_STREAMING' : 'DETERMINISTIC_POLICY_PLANNER',
-      llmEnhancer,
+      plannerMode:
+        !deterministicOnly && llmEnhancer
+          ? 'OPENAI_STREAMING'
+          : 'DETERMINISTIC_POLICY_PLANNER',
+      llmEnhancer: deterministicOnly ? undefined : llmEnhancer,
       sendSetupGreeting: provenance !== 'LIVE_TWILIO_CONVERSATIONRELAY',
+      sharedLedger: useSharedAuthority ? sharedYardLedger : undefined,
+      requirePinForDockMutation: config.requirePinForDockMutation,
     });
 
-    let hasInboundFrames = false;
+    let boundSessionId: string | null = null;
+    let rejectedOwnership = false;
 
     ws.on('message', async (rawData) => {
-      hasInboundFrames = true;
+      if (rejectedOwnership) return;
       const rawText = rawData.toString('utf8');
-      if (rawText.length > 32 * 1024 || orchestrator.isTerminal()) {
+      if (rawText.length > 32 * 1024) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(1009, 'Inbound frame exceeds 32KB limit');
+        }
         return;
       }
+      if (orchestrator.isTerminal()) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(1008, 'Session already terminal');
+        }
+        return;
+      }
+
       try {
-        const result = await orchestrator.handleRawJson(rawText);
-        if (!result.aborted) {
-          for (const frame of result.outboundFrames) {
+        const parsed = parseInboundRelayMessage(rawText);
+
+        if (parsed.type === 'setup' && !orchestrator.hasCompletedSetup()) {
+          const existingActive = activeOrchestrators.get(parsed.sessionId);
+          if (
+            existingActive &&
+            existingActive.ownerToken !== ownerToken &&
+            !existingActive.orchestrator.isTerminal()
+          ) {
+            rejectedOwnership = true;
             if (ws.readyState === WebSocket.OPEN) {
+              ws.close(1008, 'Duplicate active sessionId ownership conflict');
+            }
+            return;
+          }
+
+          // Bind current sharedYardLedger at accepted setup (not stale pre-setup socket open snapshot)
+          // and preserve monotonic stateVersion even after sessionHistory eviction.
+          const highWater = sessionHighWaterVersion.get(parsed.sessionId) ?? -1;
+          orchestrator = new ConversationRelayOrchestrator({
+            sessionId: parsed.sessionId,
+            callSid: parsed.callSid,
+            provenance,
+            plannerMode:
+              !deterministicOnly && llmEnhancer
+                ? 'OPENAI_STREAMING'
+                : 'DETERMINISTIC_POLICY_PLANNER',
+            llmEnhancer: deterministicOnly ? undefined : llmEnhancer,
+            sendSetupGreeting: provenance !== 'LIVE_TWILIO_CONVERSATIONRELAY',
+            sharedLedger: useSharedAuthority ? sharedYardLedger : undefined,
+            requirePinForDockMutation: config.requirePinForDockMutation,
+            initialStateVersion: highWater + 1,
+          });
+
+          boundSessionId = parsed.sessionId;
+          activeOrchestrators.set(boundSessionId, {
+            ownerToken,
+            orchestrator,
+            useShared: useSharedAuthority,
+          });
+        }
+
+        const result = await orchestrator.handleMessage(parsed);
+        const epochStillCurrent = result.turnEpoch === orchestrator.getCurrentEpoch();
+        if (!result.aborted && epochStillCurrent && ws.readyState === WebSocket.OPEN) {
+          let firstTextSendPerfNow: number | null = null;
+          let anySent = false;
+          for (const frame of result.outboundFrames) {
+            if (ws.readyState === WebSocket.OPEN && result.turnEpoch === orchestrator.getCurrentEpoch()) {
+              if (firstTextSendPerfNow === null && frame.type === 'text') {
+                firstTextSendPerfNow = performance.now();
+              }
               ws.send(JSON.stringify(frame));
+              anySent = true;
             }
           }
-          broadcastSession(result.session);
-        } else if (result.session.status === 'INTERRUPTED') {
+          if (anySent) {
+            orchestrator.recordFirstSocketSend(
+              result.turnEpoch,
+              firstTextSendPerfNow ?? performance.now()
+            );
+          } else if (result.outboundFrames.length > 0) {
+            orchestrator.markOutboundTurnDropped(result.turnEpoch);
+          }
+          broadcastSession(orchestrator.getSnapshot());
+        } else if (!result.aborted && result.outboundFrames.length > 0) {
+          orchestrator.markOutboundTurnDropped(result.turnEpoch);
+          broadcastSession(orchestrator.getSnapshot());
+        } else if (result.session.status === 'INTERRUPTED' || parsed.type === 'interrupt') {
           broadcastSession(result.session);
         }
       } catch (err) {
-        console.error('ConversationRelay frame handling diagnostic:', err instanceof Error ? err.message : err);
+        console.error(
+          'ConversationRelay frame handling diagnostic:',
+          err instanceof Error ? err.message : err
+        );
         if (ws.readyState === WebSocket.OPEN) {
           ws.close(1003, 'Invalid ConversationRelay frame');
         }
@@ -462,25 +776,36 @@ export async function createPortRelayServer(
     });
 
     ws.on('close', () => {
-      if (!hasInboundFrames) return;
+      if (!boundSessionId || rejectedOwnership) return;
+      const activeEntry = activeOrchestrators.get(boundSessionId);
+      if (activeEntry && activeEntry.ownerToken !== ownerToken) {
+        return;
+      }
       const endedSnapshot = orchestrator.markEnded();
       broadcastSession(endedSnapshot);
+      activeOrchestrators.delete(boundSessionId);
     });
   };
 
   liveRelayWss.on('connection', (ws) => {
-    attachOrchestrator(ws, 'LIVE_TWILIO_CONVERSATIONRELAY');
+    const provenance: ProvenanceMode = config.twilioValidateSignature
+      ? 'LIVE_TWILIO_CONVERSATIONRELAY'
+      : 'LOCAL_WEBSOCKET_HARNESS';
+    attachOrchestrator(ws, provenance, true, false);
   });
 
-  harnessRelayWss.on('connection', (ws) => {
-    attachOrchestrator(ws, 'LOCAL_WEBSOCKET_HARNESS');
+  harnessRelayWss.on('connection', (ws, req) => {
+    const reqUrl = new URL(req.url ?? '/ws/harness', `http://${req.headers.host ?? '127.0.0.1'}`);
+    const useShared = reqUrl.searchParams.get('ledger') !== 'isolated';
+    const deterministicOnly = reqUrl.searchParams.get('enhancer') === 'deterministic';
+    attachOrchestrator(ws, 'LOCAL_WEBSOCKET_HARNESS', useShared, deterministicOnly);
   });
 
   server.on('upgrade', (req, socket, head) => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
 
     if (reqUrl.pathname === '/ws/telemetry') {
-      if (!isLoopbackRemote(req.socket.remoteAddress)) {
+      if (!isDirectLoopbackRequest(req) || !isAllowedLoopbackOrigin(req.headers.origin)) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
@@ -491,9 +816,12 @@ export async function createPortRelayServer(
       return;
     }
 
-    // Isolated loopback-only harness endpoint (never shares public Twilio path)
     if (reqUrl.pathname === '/ws/harness') {
-      if (!config.allowLocalHarness || !isLoopbackRemote(req.socket.remoteAddress)) {
+      if (
+        !config.allowLocalHarness ||
+        !isDirectLoopbackRequest(req) ||
+        !isAllowedLoopbackOrigin(req.headers.origin)
+      ) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
@@ -504,7 +832,6 @@ export async function createPortRelayServer(
       return;
     }
 
-    // Public Twilio ConversationRelay endpoint — strictly validates X-Twilio-Signature whenever enabled
     if (reqUrl.pathname === '/ws/conversation-relay') {
       if (config.twilioValidateSignature) {
         const effectiveHost = config.publicDomain || req.headers.host || `${config.host}:${config.port}`;
@@ -526,41 +853,108 @@ export async function createPortRelayServer(
     socket.destroy();
   });
 
+  async function waitForSessionPredicate(
+    sessionId: string,
+    predicate: (s: CallSessionState) => boolean,
+    timeoutMs = 4000
+  ): Promise<CallSessionState> {
+    const existing = sessionHistory.get(sessionId);
+    if (existing && predicate(existing)) {
+      return existing;
+    }
+
+    return new Promise<CallSessionState>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`Timed out waiting for predicate on session ${sessionId}`));
+      }, timeoutMs);
+
+      const listener = (s: CallSessionState) => {
+        if (predicate(s)) {
+          cleanup();
+          resolve(s);
+        }
+      };
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        const set = sessionListeners.get(sessionId);
+        if (set) {
+          set.delete(listener);
+          if (set.size === 0) sessionListeners.delete(sessionId);
+        }
+      };
+
+      const set = sessionListeners.get(sessionId) ?? new Set();
+      set.add(listener);
+      sessionListeners.set(sessionId, set);
+    });
+  }
+
   async function runRealLocalWebSocketHarness(
     boundPort: number,
     scenarioId: string
   ): Promise<CallSessionState> {
     const scenario = PROTOCOL_SCENARIOS.find((s) => s.id === scenarioId) ?? PROTOCOL_SCENARIOS[0];
-    const ws = new WebSocket(`ws://127.0.0.1:${boundPort}/ws/harness`);
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${boundPort}/ws/harness?ledger=isolated&enhancer=deterministic`
+    );
 
-    await new Promise<void>((resolve, reject) => {
-      ws.once('open', () => resolve());
-      ws.once('error', reject);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
 
-    const uniqueSuffix = Date.now().toString(36).slice(-4).toUpperCase();
-    let sessionId = '';
+      const uniqueSuffix = crypto.randomUUID().slice(0, 8).toUpperCase();
+      let sessionId = '';
+      let expectedFinalPrompts = 0;
+      let expectsEscalation = false;
 
-    for (const step of scenario.steps) {
-      const frame = structuredClone(step.frame);
-      if (frame.type === 'setup') {
-        frame.sessionId = `${frame.sessionId}-${uniqueSuffix}`;
-        frame.callSid = `${frame.callSid}-${uniqueSuffix}`;
-        sessionId = frame.sessionId;
+      for (const step of scenario.steps) {
+        const frame = structuredClone(step.frame);
+        if (frame.type === 'setup') {
+          frame.sessionId = `${frame.sessionId}-${uniqueSuffix}`;
+          frame.callSid = `${frame.callSid}-${uniqueSuffix}`;
+          sessionId = frame.sessionId;
+        } else if (frame.type === 'prompt' && frame.last !== false) {
+          expectedFinalPrompts += 1;
+          if (scenario.id === 'bilingual-waiver-escalation' && expectedFinalPrompts >= 2) {
+            expectsEscalation = true;
+          }
+        }
+
+        ws.send(JSON.stringify(frame));
+        await new Promise((r) => setTimeout(r, step.delayMs));
       }
-      ws.send(JSON.stringify(frame));
-      await new Promise((r) => setTimeout(r, step.delayMs));
-    }
 
-    await new Promise((r) => setTimeout(r, 80));
-    ws.close();
-    await new Promise((r) => setTimeout(r, 40));
+      await waitForSessionPredicate(
+        sessionId,
+        (s) => {
+          if (expectsEscalation) {
+            return s.status === 'ESCALATED' && s.frames.some((f) => f.frameType === 'end');
+          }
+          return (
+            s.latencies.length >= expectedFinalPrompts &&
+            s.latencies.every((l) => l.outcome !== 'PENDING') &&
+            s.status !== 'STREAMING'
+          );
+        },
+        5000
+      );
 
-    const found = sessions.get(sessionId);
-    if (!found) {
-      throw new Error(`Harness session ${sessionId} was not recorded`);
+      ws.close();
+      const closed = await waitForSessionPredicate(
+        sessionId,
+        (s) => s.status === 'ENDED' || s.status === 'ESCALATED',
+        2000
+      );
+      return closed;
+    } finally {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
     }
-    return found;
   }
 
   await new Promise<void>((resolve) => {
@@ -573,7 +967,8 @@ export async function createPortRelayServer(
   return {
     server,
     port: actualPort,
-    getSessions: () => Array.from(sessions.values()),
+    getSessions: () => Array.from(sessionHistory.values()),
+    getSharedLedger: () => structuredClone(sharedYardLedger),
     close: () =>
       new Promise<void>((resolve, reject) => {
         liveRelayWss.close();
