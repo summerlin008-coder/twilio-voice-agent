@@ -188,19 +188,16 @@ export function usePortRelaySocket() {
       typeof window !== 'undefined' &&
       (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
 
-    if (!isLocalOrigin) {
-      setHealth(null);
-      setWsState('DISCONNECTED');
-      setServerError('Static web build detected; running isolated Offline Protocol Replay engine.');
-      return;
-    }
-
     try {
       const res = await fetch(`${DEFAULT_HTTP_BASE}/health`);
-      if (!res.ok) {
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok || !contentType.includes('application/json')) {
         throw new Error(`Backend /health returned HTTP ${res.status}`);
       }
       const data = (await res.json()) as HealthStatus;
+      if (!data.ok || data.service !== 'portrelay-conversation-relay') {
+        throw new Error('Unexpected /health payload');
+      }
       setHealth(data);
       setServerError(null);
 
@@ -221,13 +218,17 @@ export function usePortRelaySocket() {
     } catch (err) {
       setHealth(null);
       setWsState('DISCONNECTED');
+      if (!isLocalOrigin) {
+        setServerError('Static web build detected; running isolated Offline Protocol Replay engine.');
+        return;
+      }
       setServerError(
         `Local WebSocket server unreachable at ${DEFAULT_HTTP_BASE}: ${
           err instanceof Error ? err.message : 'connection refused'
         }. Use "Retry WS" after starting npm run start:server, or run Offline Protocol Replay.`
       );
     }
-  }, []);
+  }, [mergeSessionsMonotonically]);
 
   useEffect(() => {
     void probeBackend();
@@ -426,7 +427,7 @@ export function usePortRelaySocket() {
             } catch {
               // Ignore socket cleanup errors after rejection
             }
-          }, 2500);
+          }, 4500);
 
           ws.onmessage = (evt) => {
             if (settled) return;

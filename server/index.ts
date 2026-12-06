@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import OpenAI from 'openai';
 import twilio from 'twilio';
@@ -35,11 +37,55 @@ export interface ServerConfig {
   openaiVoiceModel: string;
   handoffTransferNumber: string;
   allowLocalHarness: boolean;
+  publicDemoMode: boolean;
+  staticDistDir: string;
   requirePinForDockMutation: boolean;
+  maxRetainedSessions?: number;
 }
 
 const MAX_HTTP_BODY_BYTES = 64 * 1024;
-const MAX_RETAINED_SESSIONS = 50;
+const DEFAULT_MAX_RETAINED_SESSIONS = 50;
+const MAX_HIGH_WATER_ENTRIES = 5000;
+const MAX_HANDOFF_RECORDS = 500;
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+class FixedWindowRateLimiter {
+  private buckets = new Map<string, { count: number; resetAtMs: number }>();
+
+  constructor(
+    private readonly maxCount: number,
+    private readonly windowMs: number
+  ) {}
+
+  consume(key: string): boolean {
+    const now = Date.now();
+    const existing = this.buckets.get(key);
+    if (!existing || now >= existing.resetAtMs) {
+      if (this.buckets.size > 2000) {
+        this.buckets.clear();
+      }
+      this.buckets.set(key, { count: 1, resetAtMs: now + this.windowMs });
+      return true;
+    }
+    if (existing.count >= this.maxCount) {
+      return false;
+    }
+    existing.count += 1;
+    return true;
+  }
+}
 
 export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   return {
@@ -57,18 +103,23 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ServerC
     openaiVoiceModel: (env.OPENAI_VOICE_MODEL ?? 'gpt-4o-mini').trim(),
     handoffTransferNumber: (env.HANDOFF_TRANSFER_NUMBER ?? '').trim(),
     allowLocalHarness: (env.ALLOW_LOCAL_HARNESS ?? 'true').toLowerCase() !== 'false',
+    publicDemoMode: (env.PUBLIC_DEMO_MODE ?? 'false').toLowerCase() === 'true',
+    staticDistDir: (env.STATIC_DIST_DIR ?? '').trim(),
     requirePinForDockMutation: (env.REQUIRE_PIN_FOR_DOCK ?? 'false').toLowerCase() === 'true',
   };
 }
 
-function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
+function isLoopbackSocketAddress(req: http.IncomingMessage): boolean {
   const remoteAddress = req.socket.remoteAddress;
-  if (!remoteAddress) return false;
-  const isLoopbackAddr =
+  return (
     remoteAddress === '127.0.0.1' ||
     remoteAddress === '::1' ||
-    remoteAddress === '::ffff:127.0.0.1';
-  if (!isLoopbackAddr) return false;
+    remoteAddress === '::ffff:127.0.0.1'
+  );
+}
+
+function isDirectLoopbackRequest(req: http.IncomingMessage): boolean {
+  if (!isLoopbackSocketAddress(req)) return false;
   if (req.headers['x-forwarded-for'] || req.headers.forwarded) return false;
   return true;
 }
@@ -81,6 +132,36 @@ function isAllowedLoopbackOrigin(origin: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+function isAllowedWorkbenchOrigin(origin: string | undefined, config: ServerConfig): boolean {
+  if (!origin) return true;
+  if (isAllowedLoopbackOrigin(origin)) return true;
+  if (!config.publicDemoMode || !config.publicDomain) return false;
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.host.toLowerCase() === config.publicDomain.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedWorkbenchRequest(req: http.IncomingMessage, config: ServerConfig): boolean {
+  if (!config.publicDemoMode) {
+    return isDirectLoopbackRequest(req) && isAllowedLoopbackOrigin(req.headers.origin);
+  }
+  if (!isLoopbackSocketAddress(req)) return false;
+  return isAllowedWorkbenchOrigin(req.headers.origin, config);
+}
+
+function resolveClientIp(req: http.IncomingMessage): string {
+  const xff = req.headers['x-forwarded-for'];
+  const first = Array.isArray(xff) ? xff[0] : xff;
+  const candidate = first?.split(',')[0]?.trim();
+  return candidate || req.socket.remoteAddress || 'unknown';
 }
 
 function readRawBody(req: http.IncomingMessage): Promise<string> {
@@ -257,15 +338,25 @@ export async function createPortRelayServer(
     ...configOverrides,
   };
 
-  if (config.publicDomain && config.twilioValidateSignature && !config.twilioAuthToken) {
+  if (
+    config.publicDomain &&
+    config.twilioValidateSignature &&
+    !config.twilioAuthToken &&
+    !config.publicDemoMode
+  ) {
     throw new Error(
       'Refusing to start public ConversationRelay server with TWILIO_VALIDATE_SIGNATURE=true and empty TWILIO_AUTH_TOKEN'
     );
   }
 
   let sharedYardLedger = createInitialFreightLedger();
+  const harnessRunLimiter = new FixedWindowRateLimiter(30, 10 * 60 * 1000);
+  const wsPromptLimiter = new FixedWindowRateLimiter(60, 10 * 60 * 1000);
+  const maxRetainedSessions = Math.max(1, config.maxRetainedSessions ?? DEFAULT_MAX_RETAINED_SESSIONS);
   const sessionHistory = new Map<string, CallSessionState>();
-  // Tracks monotonic stateVersion high-water marks across MAX_RETAINED_SESSIONS eviction
+  // Dedicated bounded escalated-handoff store isolated from non-escalated sessionHistory eviction
+  const handoffStore = new Map<string, CallSessionState>();
+  // Bounded LRU high-water stateVersion map surviving sessionHistory eviction within this process
   const sessionHighWaterVersion = new Map<string, number>();
   const activeOrchestrators = new Map<
     string,
@@ -277,12 +368,26 @@ export async function createPortRelayServer(
 
   const retainSession = (snapshot: CallSessionState) => {
     const prevHw = sessionHighWaterVersion.get(snapshot.sessionId) ?? -1;
-    if (snapshot.stateVersion > prevHw) {
-      sessionHighWaterVersion.set(snapshot.sessionId, snapshot.stateVersion);
+    const nextHw = Math.max(prevHw, snapshot.stateVersion);
+    sessionHighWaterVersion.delete(snapshot.sessionId);
+    sessionHighWaterVersion.set(snapshot.sessionId, nextHw);
+    while (sessionHighWaterVersion.size > MAX_HIGH_WATER_ENTRIES) {
+      const oldestHw = sessionHighWaterVersion.keys().next().value;
+      if (oldestHw) sessionHighWaterVersion.delete(oldestHw);
     }
+
+    if (snapshot.handoff || snapshot.handoffOutcome) {
+      handoffStore.delete(snapshot.sessionId);
+      handoffStore.set(snapshot.sessionId, snapshot);
+      while (handoffStore.size > MAX_HANDOFF_RECORDS) {
+        const oldestHandoff = handoffStore.keys().next().value;
+        if (oldestHandoff) handoffStore.delete(oldestHandoff);
+      }
+    }
+
     sessionHistory.delete(snapshot.sessionId);
     sessionHistory.set(snapshot.sessionId, snapshot);
-    while (sessionHistory.size > MAX_RETAINED_SESSIONS) {
+    while (sessionHistory.size > maxRetainedSessions) {
       const oldestKey = sessionHistory.keys().next().value;
       if (oldestKey) {
         sessionHistory.delete(oldestKey);
@@ -318,7 +423,7 @@ export async function createPortRelayServer(
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
 
     const origin = req.headers.origin;
-    if (origin && isAllowedLoopbackOrigin(origin)) {
+    if (origin && isAllowedWorkbenchOrigin(origin, config)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     }
@@ -341,6 +446,7 @@ export async function createPortRelayServer(
           twilioValidateSignature: config.twilioValidateSignature,
           openaiConfigured: Boolean(config.openaiApiKey),
           publicDomainConfigured: Boolean(config.publicDomain),
+          publicDemoMode: config.publicDemoMode,
           plannerMode: config.openaiApiKey || llmEnhancerOverride ? 'OPENAI_STREAMING' : 'DETERMINISTIC_POLICY_PLANNER',
           activeSessionCount: activeOrchestrators.size,
           retainedSessionCount: sessionHistory.size,
@@ -365,10 +471,12 @@ export async function createPortRelayServer(
       const expectedUrl = `${useTls ? 'https' : 'http'}://${effectiveHost}${reqUrl.pathname}${reqUrl.search}`;
       const sig = req.headers['x-twilio-signature'] as string | undefined;
 
-      const allowLocalPreview =
-        req.method === 'GET' && !config.publicDomain && !config.twilioAuthToken && isDirectLoopbackRequest(req);
+      const allowReadOnlyPreview =
+        req.method === 'GET' &&
+        !config.twilioAuthToken &&
+        ((!config.publicDomain && isDirectLoopbackRequest(req)) || config.publicDemoMode);
 
-      if (!allowLocalPreview && !validateTwilioRequest(config, sig, expectedUrl, params)) {
+      if (!allowReadOnlyPreview && !validateTwilioRequest(config, sig, expectedUrl, params)) {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
         res.end('Forbidden: Invalid X-Twilio-Signature');
         return;
@@ -447,8 +555,16 @@ export async function createPortRelayServer(
         }
       }
 
+      const combinedLookup = new Map<string, CallSessionState>();
+      for (const [k, v] of handoffStore.entries()) combinedLookup.set(k, v);
+      for (const [k, v] of sessionHistory.entries()) {
+        const prev = combinedLookup.get(k);
+        if (!prev || v.stateVersion >= prev.stateVersion) {
+          combinedLookup.set(k, v);
+        }
+      }
       const matchingSessions = params.CallSid
-        ? Array.from(sessionHistory.values()).filter((s) => s.callSid === params.CallSid)
+        ? Array.from(combinedLookup.values()).filter((s) => s.callSid === params.CallSid)
         : [];
       const primarySession = matchingSessions[0] ?? null;
 
@@ -576,7 +692,51 @@ export async function createPortRelayServer(
       return;
     }
 
-    if (!isDirectLoopbackRequest(req) || !isAllowedLoopbackOrigin(req.headers.origin)) {
+    if (
+      config.staticDistDir &&
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      !reqUrl.pathname.startsWith('/api/') &&
+      !reqUrl.pathname.startsWith('/ws/')
+    ) {
+      const distRoot = path.resolve(config.staticDistDir);
+      let decodedPath = '/';
+      try {
+        decodedPath = decodeURIComponent(reqUrl.pathname);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        res.end('Bad Request');
+        return;
+      }
+      const relPath = decodedPath.replace(/^\/+/, '');
+      const candidatePath = path.resolve(distRoot, relPath === '' ? 'index.html' : relPath);
+      const insideRoot =
+        candidatePath === distRoot || candidatePath.startsWith(`${distRoot}${path.sep}`);
+      if (insideRoot) {
+        let fileToServe: string | null = null;
+        if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+          fileToServe = candidatePath;
+        } else if (!path.basename(relPath).includes('.')) {
+          const spaFallback = path.join(distRoot, 'index.html');
+          if (fs.existsSync(spaFallback) && fs.statSync(spaFallback).isFile()) {
+            fileToServe = spaFallback;
+          }
+        }
+        if (fileToServe) {
+          const ext = path.extname(fileToServe).toLowerCase();
+          res.writeHead(200, {
+            'Content-Type': STATIC_MIME_TYPES[ext] ?? 'application/octet-stream',
+          });
+          if (req.method === 'HEAD') {
+            res.end();
+          } else {
+            fs.createReadStream(fileToServe).pipe(res);
+          }
+          return;
+        }
+      }
+    }
+
+    if (!isAllowedWorkbenchRequest(req, config)) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Local workbench endpoints restricted to direct loopback origin' }));
       return;
@@ -607,6 +767,11 @@ export async function createPortRelayServer(
       if (!config.allowLocalHarness) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Local harness disabled' }));
+        return;
+      }
+      if (config.publicDemoMode && !harnessRunLimiter.consume(resolveClientIp(req))) {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Public demo rate limit exceeded; retry shortly.' }));
         return;
       }
       try {
@@ -655,7 +820,8 @@ export async function createPortRelayServer(
     ws: WebSocket,
     provenance: ProvenanceMode,
     useSharedAuthority: boolean,
-    deterministicOnly = false
+    deterministicOnly = false,
+    clientIp = 'local'
   ) => {
     const ownerToken = crypto.randomUUID();
     const tempId = `HARNESS-LOCAL-${ownerToken.slice(0, 8).toUpperCase()}`;
@@ -694,6 +860,29 @@ export async function createPortRelayServer(
 
       try {
         const parsed = parseInboundRelayMessage(rawText);
+
+        if (
+          config.publicDemoMode &&
+          provenance === 'LOCAL_WEBSOCKET_HARNESS' &&
+          parsed.type === 'prompt' &&
+          parsed.last !== false &&
+          clientIp !== '127.0.0.1' &&
+          clientIp !== '::1' &&
+          clientIp !== '::ffff:127.0.0.1' &&
+          !wsPromptLimiter.consume(clientIp)
+        ) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'text',
+                token: 'Public demo rate limit reached for this IP. Please retry in a few minutes.',
+                last: true,
+              })
+            );
+            ws.close(1008, 'Public demo prompt rate limit exceeded');
+          }
+          return;
+        }
 
         if (parsed.type === 'setup' && !orchestrator.hasCompletedSetup()) {
           const existingActive = activeOrchestrators.get(parsed.sessionId);
@@ -798,14 +987,14 @@ export async function createPortRelayServer(
     const reqUrl = new URL(req.url ?? '/ws/harness', `http://${req.headers.host ?? '127.0.0.1'}`);
     const useShared = reqUrl.searchParams.get('ledger') !== 'isolated';
     const deterministicOnly = reqUrl.searchParams.get('enhancer') === 'deterministic';
-    attachOrchestrator(ws, 'LOCAL_WEBSOCKET_HARNESS', useShared, deterministicOnly);
+    attachOrchestrator(ws, 'LOCAL_WEBSOCKET_HARNESS', useShared, deterministicOnly, resolveClientIp(req));
   });
 
   server.on('upgrade', (req, socket, head) => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? `${config.host}:${config.port}`}`);
 
     if (reqUrl.pathname === '/ws/telemetry') {
-      if (!isDirectLoopbackRequest(req) || !isAllowedLoopbackOrigin(req.headers.origin)) {
+      if (!isAllowedWorkbenchRequest(req, config)) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
@@ -817,11 +1006,7 @@ export async function createPortRelayServer(
     }
 
     if (reqUrl.pathname === '/ws/harness') {
-      if (
-        !config.allowLocalHarness ||
-        !isDirectLoopbackRequest(req) ||
-        !isAllowedLoopbackOrigin(req.headers.origin)
-      ) {
+      if (!config.allowLocalHarness || !isAllowedWorkbenchRequest(req, config)) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;

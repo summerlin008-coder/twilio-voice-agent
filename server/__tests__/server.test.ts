@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import twilio from 'twilio';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
@@ -482,5 +485,143 @@ describe('PortRelay HTTP + ConversationRelay WebSocket server', () => {
     expect(payload.session.callSid.startsWith('HARNESS-LOCAL-')).toBe(true);
     expect(payload.session.transcript.some((t) => t.interrupted && t.truncationMode === 'EXACT_PREFIX')).toBe(true);
     expect(payload.session.latencies.every((l) => typeof l.firstSocketSendMs === 'number' && l.outcome === 'COMPLETED')).toBe(true);
+  });
+
+  it('preserves escalated handoff reconciliation and monotonic stateVersion across sessionHistory eviction', async () => {
+    handle = await createPortRelayServer({
+      port: 0,
+      publicDomain: '',
+      twilioAuthToken: '',
+      twilioValidateSignature: false,
+      handoffTransferNumber: '+15559990000',
+      allowLocalHarness: true,
+      requirePinForDockMutation: false,
+      openaiApiKey: '',
+      maxRetainedSessions: 2,
+    });
+
+    // 1. Escalate EVICT-1 and close
+    const ws1 = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/harness`);
+    const frames1: Array<Record<string, unknown>> = [];
+    await new Promise<void>((res) => ws1.once('open', () => res()));
+    ws1.on('message', (d) => frames1.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+    ws1.send(JSON.stringify({ type: 'setup', sessionId: 'EVICT-1', callSid: 'CALL-EV1', from: 'A', to: 'B' }));
+    ws1.send(JSON.stringify({ type: 'prompt', voicePrompt: 'Check 90241 temperature.', last: true }));
+    const endFrame1 = await waitForCondition(() => frames1.find((f) => f.type === 'end'));
+    await closeWsAndWait(ws1);
+    const priorVersion = handle.getSessions().find((s) => s.sessionId === 'EVICT-1')!.stateVersion;
+
+    // 2. Run & close 2 ordinary sessions so EVICT-1 is evicted from bounded sessionHistory (maxRetainedSessions=2)
+    for (const n of ['2', '3']) {
+      const wsN = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/harness`);
+      const framesN: Array<Record<string, unknown>> = [];
+      await new Promise<void>((res) => wsN.once('open', () => res()));
+      wsN.on('message', (d) => framesN.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+      wsN.send(JSON.stringify({ type: 'setup', sessionId: `EVICT-${n}`, callSid: `CALL-EV${n}`, from: 'A', to: 'B' }));
+      await waitForCondition(() => framesN.find((f) => f.type === 'text' && f.last === true));
+      await closeWsAndWait(wsN);
+    }
+
+    expect(handle.getSessions().some((s) => s.sessionId === 'EVICT-1')).toBe(false);
+
+    // 3. /twiml/handoff still reconciles EVICT-1 via dedicated handoffStore
+    const handoffRes = await fetch(`http://127.0.0.1:${handle.port}/twiml/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ CallSid: 'CALL-EV1', HandoffData: String(endFrame1.handoffData) }).toString(),
+    });
+    expect(handoffRes.status).toBe(200);
+    expect(await handoffRes.text()).toContain('<Dial>+15559990000</Dial>');
+
+    // 4. Reusing evicted sessionId preserves monotonic stateVersion > priorVersion
+    const wsReuse = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/harness`);
+    const framesReuse: Array<Record<string, unknown>> = [];
+    await new Promise<void>((res) => wsReuse.once('open', () => res()));
+    wsReuse.on('message', (d) => framesReuse.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+    wsReuse.send(JSON.stringify({ type: 'setup', sessionId: 'EVICT-1', callSid: 'CALL-EV1-NEW', from: 'A', to: 'B' }));
+    await waitForCondition(() => framesReuse.find((f) => f.type === 'text' && f.last === true));
+    const reused = handle.getSessions().find((s) => s.sessionId === 'EVICT-1');
+    expect(reused?.stateVersion).toBeGreaterThan(priorVersion);
+    await closeWsAndWait(wsReuse);
+  });
+
+  it('supports publicDemoMode behind TLS proxy while keeping POST /twiml fail-closed and rejecting foreign origins', async () => {
+    const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'portrelay-dist-'));
+    try {
+      fs.writeFileSync(path.join(tmpDist, 'index.html'), '<!doctype html><title>PortRelay Test</title>', 'utf8');
+
+      handle = await createPortRelayServer({
+        port: 0,
+        publicDomain: 'relay.test.example:8443',
+        twilioAuthToken: '',
+        twilioValidateSignature: true,
+        allowLocalHarness: true,
+        publicDemoMode: true,
+        staticDistDir: tmpDist,
+        openaiApiKey: '',
+      });
+
+      const baseHttp = `http://127.0.0.1:${handle.port}`;
+
+      // Static index.html served cleanly
+      const indexRes = await fetch(`${baseHttp}/`);
+      expect(indexRes.status).toBe(200);
+      expect(await indexRes.text()).toContain('PortRelay Test');
+
+      // /health exposes publicDemoMode and keeps twilioConfigured false
+      const healthRes = await fetch(`${baseHttp}/health`);
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as Record<string, unknown>;
+      expect(healthJson.publicDemoMode).toBe(true);
+      expect(healthJson.twilioConfigured).toBe(false);
+
+      // GET /twiml preview allowed cleanly while POST /twiml remains fail-closed 403
+      const twimlPreviewRes = await fetch(`${baseHttp}/twiml`);
+      expect(twimlPreviewRes.status).toBe(200);
+      expect(await twimlPreviewRes.text()).toContain('wss://relay.test.example:8443/ws/conversation-relay');
+
+      const postTwimlRes = await fetch(`${baseHttp}/twiml`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'CallSid=UNAUTH-TEST',
+      });
+      expect(postTwimlRes.status).toBe(403);
+
+      // Proxied X-Forwarded-For with matching publicDomain Origin succeeds on /api/sessions and /ws/harness
+      const proxiedSessions = await fetch(`${baseHttp}/api/sessions`, {
+        headers: {
+          'X-Forwarded-For': '203.0.113.10',
+          Origin: 'https://relay.test.example:8443',
+        },
+      });
+      expect(proxiedSessions.status).toBe(200);
+
+      const wsAllowed = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/harness`, {
+        headers: {
+          'X-Forwarded-For': '203.0.113.10',
+          Origin: 'https://relay.test.example:8443',
+        },
+      });
+      const frames: Array<Record<string, unknown>> = [];
+      await new Promise<void>((res, rej) => {
+        wsAllowed.once('open', () => res());
+        wsAllowed.once('error', rej);
+      });
+      wsAllowed.on('message', (d) => frames.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+      wsAllowed.send(JSON.stringify({ type: 'setup', sessionId: 'PUB-1', callSid: 'CALL-PUB-1', from: 'A', to: 'B' }));
+      await waitForCondition(() => frames.find((f) => f.type === 'text' && f.last === true));
+      await closeWsAndWait(wsAllowed);
+
+      // Foreign Origin rejected with 403
+      const evilRes = await fetch(`${baseHttp}/api/sessions`, {
+        headers: {
+          'X-Forwarded-For': '203.0.113.10',
+          Origin: 'https://evil.example.com',
+        },
+      });
+      expect(evilRes.status).toBe(403);
+    } finally {
+      fs.rmSync(tmpDist, { recursive: true, force: true });
+    }
   });
 });
