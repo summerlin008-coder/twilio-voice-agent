@@ -1023,6 +1023,15 @@ describe('ConversationRelayOrchestrator lifecycle, protocol fencing & races', ()
     expect(ambigClearance.session.handoff).toBeNull();
     expect(ambigClearance.outboundFrames.some((f) => f.type === 'end')).toBe(false);
     expect(ambigClearance.session.transcript.at(-1)?.plannedText).toContain('Multiple shipment IDs');
+
+    // Shipment-independent escalation (human transfer request) still fires cleanly on ambiguous prompts
+    const ambigTransfer = await holdLookupOrch.handleMessage({
+      type: 'prompt',
+      voicePrompt: 'Compare 88412 and 77105, transfer me to a human.',
+      last: true,
+    });
+    expect(ambigTransfer.session.status).toBe('ESCALATED');
+    expect(ambigTransfer.session.handoff?.ruleId).toBe('ESC_CALLER_REQUESTED_AGENT');
   });
 
   it('runs all 4 deterministic protocol scenarios verifying each defining outcome and null offline sendMs', async () => {
