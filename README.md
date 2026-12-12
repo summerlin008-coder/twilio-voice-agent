@@ -1,7 +1,7 @@
 # PortRelay — Real-Time Cross-Border Freight & Cold-Chain Voice AI Agent
 
 **Twilio Voice AI Hackathon Submission (`https://twilio.devpost.com`) — Track 1: The Voice AI Agent**  
-**Demo Video (`01:26`):** [youtu.be/HzLwVBly5KQ](https://youtu.be/HzLwVBly5KQ)  
+**Demo Video (`01:26`):** [youtu.be/tMyxz0yPTzw](https://youtu.be/tMyxz0yPTzw)  
 **License:** [MIT](./LICENSE)
 
 PortRelay is a real-time voice dispatch agent and live WebSocket protocol telemetry workbench built on **Twilio ConversationRelay**. Designed for truck drivers, customs brokers, and cold-chain dock coordinators calling hands-free from border terminals and loading bays, PortRelay combines sub-turn barge-in recovery, a deterministic Verbal Commitment Guard, bilingual `en-US` / `es-ES` mid-call switching, and deterministic human escalation handoffs.
